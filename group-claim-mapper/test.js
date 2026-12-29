@@ -1,5 +1,3 @@
-// Runs the Keycloak version pinned in the Dockerfile with the mapper installed, and checks the
-// claim in the tokens it issues. Needs Docker. Run with `npm run test-group-claim-mapper`.
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -232,7 +230,6 @@ async function createClient(protocolMappers, attributes) {
 
 const decode = token => JSON.parse(Buffer.from(token.split(".")[1], "base64url"));
 
-/** Signs in and returns the content of every place that can carry the claim. */
 async function signIn(clientId, username, scope = "openid") {
     const oidc = `/realms/${REALM}/protocol/openid-connect`;
     const credentials = { client_id: clientId, client_secret: PASSWORD };

@@ -24,13 +24,6 @@ import org.keycloak.provider.ProviderConfigProperty;
 import org.keycloak.provider.ProviderConfigurationBuilder;
 import org.keycloak.representations.IDToken;
 
-/**
- * Replaces one token claim with the ids of the user's groups and of all their parents, plus the
- * roles of one client.
- *
- * <p>The claim decides who has access, so nothing another mapper wrote to it may survive: a group
- * name is free text, and could be the id of another group or the name of a role.
- */
 public class GroupClaimMapper extends AbstractOIDCProtocolMapper
         implements OIDCAccessTokenMapper,
                 OIDCIDTokenMapper,
