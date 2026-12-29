@@ -68,11 +68,11 @@ const hardcoded = (name = "hardcoded") =>
         ...switches("true")
     });
 
-const client = (clientId, protocolMappers = [], attributes = {}) => ({
+const client = (clientId, protocolMappers = [], settings = {}) => ({
     clientId,
     secret: PASSWORD,
     directAccessGrantsEnabled: true,
-    attributes,
+    ...settings,
     protocolMappers: [
         ...protocolMappers,
         // Lets the client introspect its own tokens.
@@ -88,12 +88,21 @@ const realm = {
     realm: REALM,
     enabled: true,
     roles: {
-        realm: [{ name: "realm-role" }],
+        realm: [
+            { name: "realm-role" },
+            {
+                name: "composite-role",
+                composite: true,
+                composites: { client: { dashboard: ["viewer"] } }
+            }
+        ],
         client: {
             dashboard: [{ name: "admin" }, { name: "viewer" }],
-            other: [{ name: "other-role" }]
+            other: [{ name: "other-role" }],
+            disabled: [{ name: "disabled-role" }]
         }
     },
+    clientScopeMappings: { dashboard: [{ client: "scoped", roles: ["viewer"] }] },
     groups: [
         {
             id: ENGINEERING,
@@ -151,12 +160,16 @@ const realm = {
             ]
         }),
         user("nobody", { realmRoles: ["realm-role"] }),
+        user("composed", { realmRoles: ["composite-role"] }),
+        user("retired", { clientRoles: { disabled: ["disabled-role"] } }),
         user("many", { groups: MANY.map((_, i) => `/many-${i}`) })
     ],
     // A realm import does not validate mappers, so these can exist.
     clients: [
         { ...client("dashboard"), id: DASHBOARD },
         client("other"),
+        client("disabled", [], { enabled: false }),
+        client("scoped", [groupClaim()], { fullScopeAllowed: false }),
         client("imported-without-claim-name", [
             groupClaim({ "claim.name": undefined }, "imported-without-claim-name")
         ]),
@@ -164,6 +177,12 @@ const realm = {
             groupClaim(
                 { "claim.name": "access.groups" },
                 "imported-with-dotted-claim-name"
+            )
+        ]),
+        client("imported-with-claim-of-keycloak", [
+            groupClaim(
+                { "claim.name": "resource_access" },
+                "imported-with-claim-of-keycloak"
             )
         ]),
         client("imported-with-unknown-role-client", [
@@ -180,6 +199,13 @@ const logs = () => {
     });
     return stdout + stderr;
 };
+
+async function logged(pattern, deadline = Date.now() + 10_000) {
+    while (!pattern.test(logs())) {
+        assert.ok(Date.now() < deadline, `${pattern} is not in the log:\n${logs()}`);
+        await sleep(200);
+    }
+}
 
 const form = fields => ({ method: "POST", body: new URLSearchParams(fields) });
 
@@ -217,12 +243,12 @@ async function admin(method, path, body) {
 
 let clients = 0;
 
-async function createClient(protocolMappers, attributes) {
+async function createClient(protocolMappers, settings) {
     const clientId = `client-${++clients}`;
     const { status, text } = await admin(
         "POST",
         `/${REALM}/clients`,
-        client(clientId, protocolMappers, attributes)
+        client(clientId, protocolMappers, settings)
     );
     assert.equal(status, 201, text);
     return clientId;
@@ -230,7 +256,11 @@ async function createClient(protocolMappers, attributes) {
 
 const decode = token => JSON.parse(Buffer.from(token.split(".")[1], "base64url"));
 
-async function signIn(clientId, username, scope = "openid") {
+async function signIn(
+    clientId,
+    username,
+    { scope = "openid", userinfoStatus = 200 } = {}
+) {
     const oidc = `/realms/${REALM}/protocol/openid-connect`;
     const credentials = { client_id: clientId, client_secret: PASSWORD };
     const tokens = await ok(
@@ -243,10 +273,10 @@ async function signIn(clientId, username, scope = "openid") {
             ...credentials
         })
     );
-    // Keycloak refuses this request for a lightweight access token. The body is then empty.
-    const { body: userinfo } = await request(`${oidc}/userinfo`, {
+    const { status, body: userinfo } = await request(`${oidc}/userinfo`, {
         headers: { Authorization: `Bearer ${tokens.access_token}` }
     });
+    assert.equal(status, userinfoStatus);
     const introspection = await ok(
         `${oidc}/token/introspect`,
         form({ token: tokens.access_token, ...credentials })
@@ -283,10 +313,7 @@ before(async () => {
         ...[CONTAINER, "start-dev"]
     );
     const deadline = Date.now() + 180_000;
-    while (!logs().includes("Listening on:")) {
-        assert.ok(Date.now() < deadline, `Keycloak did not start:\n${logs()}`);
-        await sleep(500);
-    }
+    await logged(/Listening on:/, deadline);
     const { status, text } = await admin("POST", "", realm);
     assert.equal(status, 201, text);
 });
@@ -342,6 +369,35 @@ test("adds the roles of the role client and of no other client", async () => {
     );
 });
 
+test("adds only the roles that the scope of the signed-in client allows", async () => {
+    assert.deepEqual(
+        await groupsOf("scoped", "admin"),
+        everywhere([ENGINEERING, ADMINS, "viewer"])
+    );
+});
+
+test("adds a role that another role includes", async () => {
+    const clientId = await createClient([groupClaim()]);
+    assert.deepEqual(await groupsOf(clientId, "composed"), everywhere(["viewer"]));
+});
+
+test("adds no roles of a role client that is disabled", async () => {
+    const clientId = await createClient([groupClaim({ "role.client": "disabled" })]);
+    assert.deepEqual(await groupsOf(clientId, "retired"), everywhere([]));
+
+    const [disabled] = (await admin("GET", `/${REALM}/clients?clientId=disabled`)).body;
+    const path = `/${REALM}/clients/${disabled.id}`;
+    assert.equal((await admin("PUT", path, { ...disabled, enabled: true })).status, 204);
+    try {
+        assert.deepEqual(
+            await groupsOf(clientId, "retired"),
+            everywhere(["disabled-role"])
+        );
+    } finally {
+        await admin("PUT", path, { ...disabled, enabled: false });
+    }
+});
+
 const COMPETITORS = {
     "a group membership mapper": {
         writes: ADMINS,
@@ -378,7 +434,7 @@ const COMPETITORS = {
 for (const [title, { writes, mappers, scope }] of Object.entries(COMPETITORS)) {
     test(`replaces what ${title} wrote`, async () => {
         const alone = await createClient(mappers("alone"));
-        const { access } = await groupsOf(alone, "partner", scope);
+        const { access } = await groupsOf(alone, "partner", { scope });
         assert.ok([access].flat().includes(writes), `${title} wrote ${access}`);
 
         for (const [name, competitor] of [
@@ -390,7 +446,7 @@ for (const [title, { writes, mappers, scope }] of Object.entries(COMPETITORS)) {
                 ...mappers(competitor)
             ]);
             assert.deepEqual(
-                await groupsOf(clientId, "partner", scope),
+                await groupsOf(clientId, "partner", { scope }),
                 everywhere([PARTNERS, NAMED_AS_ADMINS_ID, NAMED_AS_ROLE])
             );
         }
@@ -416,11 +472,14 @@ for (const [place, name] of Object.entries(SWITCHES)) {
 }
 
 test("adds the claim to a lightweight access token only when lightweight.claim is on", async () => {
-    const lightweight = { "client.use.lightweight.access.token.enabled": "true" };
+    const lightweight = {
+        attributes: { "client.use.lightweight.access.token.enabled": "true" }
+    };
+    const refused = { userinfoStatus: 401 };
     const ids = [ENGINEERING, PLATFORM, ONCALL];
 
     const off = await createClient([groupClaim()], lightweight);
-    assert.deepEqual(await groupsOf(off, "oncall"), {
+    assert.deepEqual(await groupsOf(off, "oncall", refused), {
         access: undefined,
         id: ids,
         userinfo: undefined,
@@ -430,7 +489,7 @@ test("adds the claim to a lightweight access token only when lightweight.claim i
         [groupClaim({ "lightweight.claim": "true" })],
         lightweight
     );
-    assert.deepEqual((await groupsOf(on, "oncall")).access, ids);
+    assert.deepEqual((await groupsOf(on, "oncall", refused)).access, ids);
 });
 
 test("puts every id in the claim for a user in several hundred groups", async () => {
@@ -438,11 +497,45 @@ test("puts every id in the claim for a user in several hundred groups", async ()
     assert.deepEqual(await groupsOf(clientId, "many"), everywhere(MANY));
 });
 
+test("the admin console shows every setting", async () => {
+    const { protocolMapperTypes } = (await admin("GET", "/../serverinfo")).body;
+    const { properties } = protocolMapperTypes["openid-connect"].find(
+        type => type.id === "otterscale-group-claim-mapper"
+    );
+    assert.deepEqual(Object.fromEntries(properties.map(p => [p.name, p.defaultValue])), {
+        "claim.name": undefined,
+        "role.client": undefined,
+        "excluded.group": undefined,
+        ...switches("true"),
+        "lightweight.claim": "false"
+    });
+});
+
+test("the admin API accepts a mapper with valid settings", async () => {
+    const clientId = await createClient();
+    const [{ id }] = (await admin("GET", `/${REALM}/clients?clientId=${clientId}`)).body;
+    const { status, text } = await admin(
+        "POST",
+        `/${REALM}/clients/${id}/protocol-mappers/models`,
+        groupClaim()
+    );
+    assert.equal(status, 201, text);
+    assert.deepEqual(
+        await groupsOf(clientId, "oncall"),
+        everywhere([ENGINEERING, PLATFORM, ONCALL])
+    );
+});
+
 const INVALID = {
     "a missing claim.name": { "claim.name": undefined },
     "an empty claim.name": { "claim.name": "" },
     "a claim.name with a dot": { "claim.name": "access.groups" },
-    "a role.client that does not exist": { "role.client": "gone" }
+    "a claim.name with a space after it": { "claim.name": "groups " },
+    "the claim sub": { "claim.name": "sub" },
+    "the claim email": { "claim.name": "email" },
+    "the claim resource_access": { "claim.name": "resource_access" },
+    "a role.client that does not exist": { "role.client": "gone" },
+    "an excluded.group with a space before it": { "excluded.group": " sync-check" }
 };
 
 for (const [title, config] of Object.entries(INVALID)) {
@@ -459,12 +552,15 @@ for (const [title, config] of Object.entries(INVALID)) {
 
 for (const clientId of [
     "imported-without-claim-name",
-    "imported-with-dotted-claim-name"
+    "imported-with-dotted-claim-name",
+    "imported-with-claim-of-keycloak"
 ]) {
     test(`a mapper ${clientId} writes nothing and logs why`, async () => {
         const claims = await signIn(clientId, "oncall");
         assert.ok(!JSON.stringify(claims).includes(ENGINEERING));
-        assert.match(logs(), new RegExp(`WARN.*${clientId}.*claim\\.name`));
+        await logged(
+            new RegExp(`WARN.*client ${clientId} of realm ${REALM}.*claim\\.name`)
+        );
     });
 }
 
@@ -474,5 +570,5 @@ test("a mapper whose role client is gone writes the ids and logs why", async () 
         await groupsOf(clientId, "admin"),
         everywhere([ENGINEERING, ADMINS])
     );
-    assert.match(logs(), new RegExp(`WARN.*${clientId}.*gone`));
+    await logged(new RegExp(`WARN.*client ${clientId} of realm ${REALM}.*gone`));
 });

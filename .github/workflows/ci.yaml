@@ -20,6 +20,9 @@ jobs:
             - uses: bahmutov/npm-install@v1
             - run: npm run build-keycloak-theme
             - run: npm run test-group-claim-mapper
+            - run: npm run build-group-claim-mapper
+            - run: docker build --tag shipped .
+            - run: docker run --rm shipped ls /otterscale-theme.jar /otterscale-group-claim-mapper.jar
 
     check_if_version_upgraded:
         name: Check if version upgrade

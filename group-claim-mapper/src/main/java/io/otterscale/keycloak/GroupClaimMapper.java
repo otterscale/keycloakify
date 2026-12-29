@@ -1,11 +1,13 @@
 package io.otterscale.keycloak;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
 import org.jboss.logging.Logger;
-import org.keycloak.models.ClientModel;
 import org.keycloak.models.ClientSessionContext;
 import org.keycloak.models.GroupModel;
 import org.keycloak.models.KeycloakSession;
@@ -22,7 +24,10 @@ import org.keycloak.protocol.oidc.mappers.TokenIntrospectionTokenMapper;
 import org.keycloak.protocol.oidc.mappers.UserInfoTokenMapper;
 import org.keycloak.provider.ProviderConfigProperty;
 import org.keycloak.provider.ProviderConfigurationBuilder;
+import org.keycloak.representations.AccessToken;
 import org.keycloak.representations.IDToken;
+import org.keycloak.util.JsonSerialization;
+import org.keycloak.utils.RoleResolveUtil;
 
 public class GroupClaimMapper extends AbstractOIDCProtocolMapper
         implements OIDCAccessTokenMapper,
@@ -36,12 +41,15 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
     private static final String ROLE_CLIENT = "role.client";
     private static final String EXCLUDED_GROUP = "excluded.group";
 
+    private static final Set<String> CLAIMS_OF_KEYCLOAK = claimsOfKeycloak();
+
     private static final List<ProviderConfigProperty> CONFIG =
             ProviderConfigurationBuilder.create()
                     .property()
                     .name(CLAIM_NAME)
                     .label(OIDCAttributeMapperHelper.TOKEN_CLAIM_NAME_LABEL)
-                    .helpText("Top-level claim to replace, for example groups. Dots are not allowed.")
+                    .helpText("Top-level claim to replace, for example groups. Dots are not allowed, and"
+                            + " neither are claims that Keycloak fills in itself, such as resource_access.")
                     .type(ProviderConfigProperty.STRING_TYPE)
                     .required(true)
                     .add()
@@ -95,7 +103,10 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
         return Integer.MAX_VALUE;
     }
 
-    /** Keycloak calls this from the admin API only. A realm import can bring any configuration. */
+    /**
+     * Keycloak calls this only when a mapper is saved on its own, not when it comes with a client, a
+     * client scope or an import.
+     */
     @Override
     public void validateConfig(
             KeycloakSession session,
@@ -103,10 +114,17 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
             ProtocolMapperContainerModel container,
             ProtocolMapperModel mapper)
             throws ProtocolMapperConfigException {
-        if (!isTopLevelClaim(mapper.getConfig().get(CLAIM_NAME))) {
+        if (!isReplaceableClaim(mapper.getConfig().get(CLAIM_NAME))) {
             throw new ProtocolMapperConfigException(
-                    "claim.name must be the name of a top-level claim, without dots",
+                    "claim.name must be the name of a top-level claim that Keycloak does not fill in"
+                            + " itself, without dots or surrounding spaces",
                     "otterscaleInvalidClaimName");
+        }
+        String excluded = mapper.getConfig().get(EXCLUDED_GROUP);
+        if (excluded != null && !excluded.equals(excluded.strip())) {
+            throw new ProtocolMapperConfigException(
+                    "excluded.group must not start or end with a space",
+                    "otterscaleInvalidExcludedGroup");
         }
         String roleClient = mapper.getConfig().get(ROLE_CLIENT);
         if (isSet(roleClient) && realm.getClientByClientId(roleClient) == null) {
@@ -124,13 +142,13 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
             KeycloakSession session,
             ClientSessionContext context) {
         String claim = mapper.getConfig().get(CLAIM_NAME);
-        if (!isTopLevelClaim(claim)) {
-            LOG.warnf("Mapper %s does nothing: claim.name is missing or has a dot", mapper.getName());
+        if (!isReplaceableClaim(claim)) {
+            LOG.warnf("%s does nothing: claim.name %s is not allowed", describe(mapper, context), claim);
             return;
         }
         Set<String> values = new TreeSet<>();
         addGroupIds(userSession, mapper.getConfig().get(EXCLUDED_GROUP), values);
-        addRoles(userSession.getRealm(), context, mapper, values);
+        addRoles(session, context, mapper, values);
         token.getOtherClaims().put(claim, new ArrayList<>(values));
     }
 
@@ -149,7 +167,7 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
     }
 
     private static void addRoles(
-            RealmModel realm,
+            KeycloakSession session,
             ClientSessionContext context,
             ProtocolMapperModel mapper,
             Set<String> roles) {
@@ -157,18 +175,42 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
         if (!isSet(roleClient)) {
             return;
         }
-        ClientModel client = realm.getClientByClientId(roleClient);
-        if (client == null) {
-            LOG.warnf("Mapper %s adds no roles: client %s does not exist", mapper.getName(), roleClient);
+        RealmModel realm = context.getClientSession().getRealm();
+        if (realm.getClientByClientId(roleClient) == null) {
+            LOG.warnf("%s adds no roles: client %s does not exist", describe(mapper, context), roleClient);
             return;
         }
-        context.getRolesStream()
-                .filter(role -> role.isClientRole() && role.getContainerId().equals(client.getId()))
-                .forEach(role -> roles.add(role.getName()));
+        AccessToken.Access access =
+                RoleResolveUtil.getResolvedClientRoles(session, context, roleClient, false);
+        if (access != null && access.getRoles() != null) {
+            roles.addAll(access.getRoles());
+        }
     }
 
-    private static boolean isTopLevelClaim(String name) {
-        return isSet(name) && !name.contains(".");
+    private static String describe(ProtocolMapperModel mapper, ClientSessionContext context) {
+        return String.format(
+                "Mapper %s, signing in to client %s of realm %s,",
+                mapper.getName(),
+                context.getClientSession().getClient().getClientId(),
+                context.getClientSession().getRealm().getName());
+    }
+
+    private static boolean isReplaceableClaim(String name) {
+        return isSet(name)
+                && name.equals(name.strip())
+                && !name.contains(".")
+                && !CLAIMS_OF_KEYCLOAK.contains(name);
+    }
+
+    private static Set<String> claimsOfKeycloak() {
+        ObjectMapper json = JsonSerialization.mapper;
+        return json
+                .getSerializationConfig()
+                .introspect(json.constructType(AccessToken.class))
+                .findProperties()
+                .stream()
+                .map(BeanPropertyDefinition::getName)
+                .collect(Collectors.toUnmodifiableSet());
     }
 
     private static boolean isSet(String value) {

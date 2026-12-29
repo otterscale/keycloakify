@@ -25,9 +25,9 @@ yarn install # Or use an other package manager, just be sure to delete the yarn.
 You need to have [Maven](https://maven.apache.org/) installed to build the theme (Maven >= 3.1.1, Java >= 7).  
 The `mvn` command must be in the $PATH.
 
--   On macOS: `brew install maven`
--   On Debian/Ubuntu: `sudo apt-get install maven`
--   On Windows: `choco install openjdk` and `choco install maven` (Or download from [here](https://maven.apache.org/download.cgi))
+- On macOS: `brew install maven`
+- On Debian/Ubuntu: `sudo apt-get install maven`
+- On Windows: `choco install openjdk` and `choco install maven` (Or download from [here](https://maven.apache.org/download.cgi))
 
 ```bash
 npm run build-keycloak-theme
@@ -42,33 +42,37 @@ You can customize this behavior, see documentation [here](https://docs.keycloaki
 
 The mapper runs after every other mapper and replaces one claim with an array of strings:
 
--   the id of each group the user is in, and of all the parents of that group
--   the roles of one client, limited to the roles that the scope of the signed-in client allows
+- the id of each group the user is in, and of all the parents of that group
+- the roles of one client, limited to the roles that the scope of the signed-in client allows
 
 A user without groups and roles gets an empty array. Whatever other mappers wrote to the claim is removed, also when they are added later or run because of an optional scope. Group names never get into the claim, so nobody gains access by giving a group the name of a role or the id of another group.
 
-The image holds the mapper at `/otterscale-group-claim-mapper.jar`, next to the theme. Copy it to `/opt/keycloak/providers/` before Keycloak starts, then add a mapper of the type `otterscale-group-claim-mapper` ("Group IDs and Client Roles") to a client or a client scope.
+The image of this repository, `ghcr.io/otterscale/keycloakify`, holds the mapper at `/otterscale-group-claim-mapper.jar`, next to the theme. Copy it to `/opt/keycloak/providers/` before Keycloak starts, then add a mapper of the type `otterscale-group-claim-mapper` ("Group IDs and Client Roles") to a client or a client scope.
 
-| Setting                                                                                     | Meaning                                                                                                          |
-| ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `claim.name`                                                                                | The claim to replace, for example `groups`. Required. Must be a top-level claim, so dots are not allowed.        |
-| `role.client`                                                                               | Client ID of the client whose roles are added. Empty adds no roles.                                              |
-| `excluded.group`                                                                            | Name of a top-level group to skip, together with every group below it. Empty skips nothing.                      |
-| `access.token.claim`, `id.token.claim`, `userinfo.token.claim`, `introspection.token.claim` | Where to replace the claim. Where it is off, the mapper does nothing and the values of other mappers stay.       |
-| `lightweight.claim`                                                                         | Whether a lightweight access token has the claim as well. Off by default. Token introspection has it either way. |
+**Check that Keycloak has loaded the mapper**, after an upgrade as well: `kcadm.sh get serverinfo` has to list `otterscale-group-claim-mapper`. When the jar is missing, Keycloak starts and people sign in as before, but the claim holds whatever other mappers write, group names included. Nothing is logged, and the admin console and API no longer show the mapper.
 
-Keycloak refuses to save a mapper with an invalid `claim.name` or a `role.client` that does not exist. It does not check mappers in a realm import, or mappers that are created together with their client. Such a mapper never makes a login fail:
+**Use one mapper of this type per claim**, counting those that a client gets from its client scopes. With two, either may run last and overwrite the other.
 
--   With an invalid `claim.name` it does nothing, so the values of other mappers stay.
--   With a `role.client` that does not exist it writes the group ids without roles. This also happens when the client is deleted or its client ID changes.
+| Setting                                                                                     | Meaning                                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `claim.name`                                                                                | The claim to replace, for example `groups`. Required. Must be a top-level claim, so dots are not allowed, and none that Keycloak fills in itself, such as `sub`, `email` or `resource_access`. |
+| `role.client`                                                                               | Client ID of the client whose roles are added. Empty adds no roles.                                                                                                                            |
+| `excluded.group`                                                                            | Name of a top-level group to skip, together with every group below it. Empty skips nothing.                                                                                                    |
+| `access.token.claim`, `id.token.claim`, `userinfo.token.claim`, `introspection.token.claim` | Where to replace the claim. Where it is off, the mapper does nothing and the values of other mappers stay. `access.token.claim` has no effect on lightweight access tokens.                    |
+| `lightweight.claim`                                                                         | Whether to replace the claim in lightweight access tokens. Off by default, so the values of other mappers stay in them. Token introspection depends on `introspection.token.claim` alone.      |
 
-Both log a warning with the name of the mapper for every token.
+Keycloak checks a mapper only when it is saved on its own, in the admin console or through the `protocol-mappers` endpoints of the admin API. It then refuses an invalid `claim.name`, a `role.client` that does not exist, and an `excluded.group` with a space at its start or end. It does not check mappers that come with a client, a client scope or an import. A mapper with wrong settings never makes a login fail:
 
-Each group adds about 52 bytes to a token. The mapper never drops a group, because that would silently take access away. A user in 300 groups gets an access token of about 17 KB, and many HTTP servers refuse headers larger than 8 KB. When groups come from a directory, import only the ones that are used to grant access.
+- With an invalid `claim.name` it does nothing, so the values of other mappers stay.
+- With a `role.client` that does not exist it writes the group ids without roles. This also happens when the client is deleted or its client ID changes.
+
+Both log a warning with the names of the mapper, the client and the realm, for every token and every userinfo and introspection response that the mapper is switched on for. A `role.client` that is disabled adds no roles either, as in the rest of the token, and logs nothing.
+
+Each group adds about 52 bytes to a token. The mapper never shortens the list because of its size, as that would silently take access away. A user in 300 groups gets an access token of about 17 KB, and many HTTP servers refuse headers larger than 8 KB. When groups come from a directory, import only the ones that are used to grant access.
 
 ## Building and testing the mapper
 
-You need [Docker](https://docs.docker.com/get-docker/) with BuildKit, and Node.js for the test. Java and Maven are not needed.
+You need [Docker](https://docs.docker.com/get-docker/) with BuildKit, and Node.js. Java and Maven are not needed.
 
 ```bash
 npm run build-group-claim-mapper # Writes dist_keycloak/otterscale-group-claim-mapper.jar
@@ -94,7 +98,7 @@ npx keycloakify initialize-email-theme
 # GitHub Actions
 
 The starter comes with a generic GitHub Actions workflow that builds the theme and the mapper, tests the mapper, and publishes
-the jars [as GitHub releases artifacts](https://github.com/keycloakify/keycloakify-starter/releases/tag/v10.0.0).  
+the jars [as GitHub releases artifacts](https://github.com/keycloakify/keycloakify-starter/releases/tag/v10.0.0) and in the image `ghcr.io/otterscale/keycloakify`.  
 To release a new version **just update the `package.json` version and push**.
 
 To enable the workflow go to your fork of this repository on GitHub then navigate to:
