@@ -41,7 +41,15 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
     private static final String ROLE_CLIENT = "role.client";
     private static final String EXCLUDED_GROUP = "excluded.group";
 
-    private static final Set<String> CLAIMS_OF_KEYCLOAK = claimsOfKeycloak();
+    private static final String CLAIM_NAME_RULE =
+            "claim.name must be the name of a top-level claim that Keycloak does not fill in itself,"
+                    + " without dots or surrounding spaces";
+
+    private static final Set<String> CLAIMS_OF_TOKENS = claimsOfTokens();
+
+    /** Claims that Keycloak fills in without a property of its token classes for them. */
+    private static final Set<String> OTHER_CLAIMS_OF_KEYCLOAK =
+            Set.of("act", "active", "address", "client_id", "token_type", "username");
 
     private static final List<ProviderConfigProperty> CONFIG =
             ProviderConfigurationBuilder.create()
@@ -103,10 +111,7 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
         return Integer.MAX_VALUE;
     }
 
-    /**
-     * Keycloak calls this only when a mapper is saved on its own, not when it comes with a client, a
-     * client scope or an import.
-     */
+    /** Keycloak stores some mappers without calling this, so setClaim checks the claim name again. */
     @Override
     public void validateConfig(
             KeycloakSession session,
@@ -115,16 +120,7 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
             ProtocolMapperModel mapper)
             throws ProtocolMapperConfigException {
         if (!isReplaceableClaim(mapper.getConfig().get(CLAIM_NAME))) {
-            throw new ProtocolMapperConfigException(
-                    "claim.name must be the name of a top-level claim that Keycloak does not fill in"
-                            + " itself, without dots or surrounding spaces",
-                    "otterscaleInvalidClaimName");
-        }
-        String excluded = mapper.getConfig().get(EXCLUDED_GROUP);
-        if (excluded != null && !excluded.equals(excluded.strip())) {
-            throw new ProtocolMapperConfigException(
-                    "excluded.group must not start or end with a space",
-                    "otterscaleInvalidExcludedGroup");
+            throw new ProtocolMapperConfigException(CLAIM_NAME_RULE, "otterscaleInvalidClaimName");
         }
         String roleClient = mapper.getConfig().get(ROLE_CLIENT);
         if (isSet(roleClient) && realm.getClientByClientId(roleClient) == null) {
@@ -143,7 +139,9 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
             ClientSessionContext context) {
         String claim = mapper.getConfig().get(CLAIM_NAME);
         if (!isReplaceableClaim(claim)) {
-            LOG.warnf("%s does nothing: claim.name %s is not allowed", describe(mapper, context), claim);
+            LOG.warnf(
+                    "%s does nothing: claim.name is \"%s\", but %s",
+                    describe(mapper, context), claim, CLAIM_NAME_RULE);
             return;
         }
         Set<String> values = new TreeSet<>();
@@ -153,6 +151,7 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
     }
 
     private static void addGroupIds(UserSessionModel userSession, String excluded, Set<String> ids) {
+        String excludedName = excluded == null ? "" : excluded.strip();
         userSession.getUser().getGroupsStream().forEach(group -> {
             List<String> path = new ArrayList<>();
             GroupModel top = group;
@@ -160,7 +159,7 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
                 path.add(g.getId());
                 top = g;
             }
-            if (!top.getName().equals(excluded)) {
+            if (!top.getName().strip().equals(excludedName)) {
                 ids.addAll(path);
             }
         });
@@ -177,7 +176,9 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
         }
         RealmModel realm = context.getClientSession().getRealm();
         if (realm.getClientByClientId(roleClient) == null) {
-            LOG.warnf("%s adds no roles: client %s does not exist", describe(mapper, context), roleClient);
+            LOG.warnf(
+                    "%s adds no roles: role.client is \"%s\", which does not exist",
+                    describe(mapper, context), roleClient);
             return;
         }
         AccessToken.Access access =
@@ -189,7 +190,7 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
 
     private static String describe(ProtocolMapperModel mapper, ClientSessionContext context) {
         return String.format(
-                "Mapper %s, signing in to client %s of realm %s,",
+                "Mapper \"%s\", for client \"%s\" of realm \"%s\",",
                 mapper.getName(),
                 context.getClientSession().getClient().getClientId(),
                 context.getClientSession().getRealm().getName());
@@ -199,10 +200,11 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
         return isSet(name)
                 && name.equals(name.strip())
                 && !name.contains(".")
-                && !CLAIMS_OF_KEYCLOAK.contains(name);
+                && !CLAIMS_OF_TOKENS.contains(name)
+                && !OTHER_CLAIMS_OF_KEYCLOAK.contains(name);
     }
 
-    private static Set<String> claimsOfKeycloak() {
+    private static Set<String> claimsOfTokens() {
         ObjectMapper json = JsonSerialization.mapper;
         return json
                 .getSerializationConfig()

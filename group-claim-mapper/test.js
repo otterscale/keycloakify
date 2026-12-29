@@ -171,22 +171,16 @@ const realm = {
         client("disabled", [], { enabled: false }),
         client("scoped", [groupClaim()], { fullScopeAllowed: false }),
         client("imported-without-claim-name", [
-            groupClaim({ "claim.name": undefined }, "imported-without-claim-name")
+            groupClaim({ "claim.name": undefined }, "broken")
         ]),
         client("imported-with-dotted-claim-name", [
-            groupClaim(
-                { "claim.name": "access.groups" },
-                "imported-with-dotted-claim-name"
-            )
+            groupClaim({ "claim.name": "access.groups" }, "broken")
         ]),
         client("imported-with-claim-of-keycloak", [
-            groupClaim(
-                { "claim.name": "resource_access" },
-                "imported-with-claim-of-keycloak"
-            )
+            groupClaim({ "claim.name": "resource_access" }, "broken")
         ]),
         client("imported-with-unknown-role-client", [
-            groupClaim({ "role.client": "gone" }, "imported-with-unknown-role-client")
+            groupClaim({ "role.client": "gone" }, "broken")
         ])
     ]
 };
@@ -273,10 +267,14 @@ async function signIn(
             ...credentials
         })
     );
-    const { status, body: userinfo } = await request(`${oidc}/userinfo`, {
+    const {
+        status,
+        body: userinfo,
+        text
+    } = await request(`${oidc}/userinfo`, {
         headers: { Authorization: `Bearer ${tokens.access_token}` }
     });
-    assert.equal(status, userinfoStatus);
+    assert.equal(status, userinfoStatus, `userinfo: ${status} ${text}`);
     const introspection = await ok(
         `${oidc}/token/introspect`,
         form({ token: tokens.access_token, ...credentials })
@@ -349,6 +347,11 @@ test("skips the excluded top-level group and every group below it", async () => 
         await groupsOf(excluding, "synced"),
         everywhere([ENGINEERING, PARTNERS, NAMED_LIKE_EXCLUDED])
     );
+    const spaced = await createClient([groupClaim({ "excluded.group": " sync-check " })]);
+    assert.deepEqual(
+        await groupsOf(spaced, "synced"),
+        await groupsOf(excluding, "synced")
+    );
     const including = await createClient([groupClaim({ "excluded.group": "" })]);
     assert.deepEqual(
         await groupsOf(including, "synced"),
@@ -397,6 +400,31 @@ test("adds no roles of a role client that is disabled", async () => {
         await admin("PUT", path, { ...disabled, enabled: false });
     }
 });
+
+for (const [title, { protocolMapper, config, username, role }] of Object.entries({
+    "a role that a mapper adds": {
+        protocolMapper: "oidc-hardcoded-role-mapper",
+        config: { role: "dashboard.viewer" },
+        username: "nobody",
+        role: "viewer"
+    },
+    "a role under the name that a mapper gives it": {
+        protocolMapper: "oidc-role-name-mapper",
+        config: { role: "dashboard.viewer", "new.role.name": "dashboard.renamed" },
+        username: "composed",
+        role: "renamed"
+    }
+})) {
+    test(`adds ${title}, as resource_access has it`, async () => {
+        const clientId = await createClient([
+            groupClaim(),
+            mapper("roles", protocolMapper, config)
+        ]);
+        const { access } = await signIn(clientId, username);
+        assert.deepEqual(access.groups, [role]);
+        assert.deepEqual(access.resource_access.dashboard.roles, [role]);
+    });
+}
 
 const COMPETITORS = {
     "a group membership mapper": {
@@ -471,6 +499,28 @@ for (const [place, name] of Object.entries(SWITCHES)) {
     });
 }
 
+test("follows the older switches where introspection and userinfo have none", async () => {
+    const ids = [ENGINEERING, PLATFORM, ONCALL];
+    for (const [place, follower] of [
+        ["access", "introspection"],
+        ["id", "userinfo"]
+    ]) {
+        const clientId = await createClient([
+            groupClaim({
+                ...switches("false"),
+                [SWITCHES[place]]: "true",
+                [SWITCHES[follower]]: undefined
+            }),
+            hardcoded()
+        ]);
+        assert.deepEqual(await groupsOf(clientId, "oncall"), {
+            ...everywhere("admin"),
+            [place]: ids,
+            [follower]: ids
+        });
+    }
+});
+
 test("adds the claim to a lightweight access token only when lightweight.claim is on", async () => {
     const lightweight = {
         attributes: { "client.use.lightweight.access.token.enabled": "true" }
@@ -511,19 +561,53 @@ test("the admin console shows every setting", async () => {
     });
 });
 
-test("the admin API accepts a mapper with valid settings", async () => {
-    const clientId = await createClient();
-    const [{ id }] = (await admin("GET", `/${REALM}/clients?clientId=${clientId}`)).body;
-    const { status, text } = await admin(
-        "POST",
-        `/${REALM}/clients/${id}/protocol-mappers/models`,
-        groupClaim()
-    );
-    assert.equal(status, 201, text);
-    assert.deepEqual(
-        await groupsOf(clientId, "oncall"),
-        everywhere([ENGINEERING, PLATFORM, ONCALL])
-    );
+for (const [title, config] of Object.entries({
+    "every setting": {},
+    "another claim": { "claim.name": "teams" },
+    "an empty role.client and excluded.group": {
+        "role.client": "",
+        "excluded.group": ""
+    },
+    "no role.client and excluded.group": {
+        "role.client": undefined,
+        "excluded.group": undefined
+    }
+})) {
+    test(`the admin API accepts a mapper with ${title}`, async () => {
+        const clientId = await createClient();
+        const [{ id }] = (await admin("GET", `/${REALM}/clients?clientId=${clientId}`))
+            .body;
+        const settings = groupClaim(config);
+        const { status, text } = await admin(
+            "POST",
+            `/${REALM}/clients/${id}/protocol-mappers/models`,
+            settings
+        );
+        assert.equal(status, 201, text);
+        const { access } = await signIn(clientId, "oncall");
+        const { groups, teams } = access;
+        const ids = [ENGINEERING, PLATFORM, ONCALL];
+        assert.deepEqual(
+            { groups, teams },
+            { groups: undefined, teams: undefined, [settings.config["claim.name"]]: ids }
+        );
+    });
+}
+
+test("the admin API refuses every claim that Keycloak fills in", async () => {
+    const places = Object.values(await signIn(await createClient(), "admin"));
+    const claims = new Set([...places.flatMap(Object.keys), "act", "address"]);
+    assert.ok(claims.has("resource_access") && claims.has("username"), [...claims]);
+    const accepted = [];
+    for (const claim of claims) {
+        const { status } = await admin(
+            "POST",
+            `/${REALM}/clients/${DASHBOARD}/protocol-mappers/models`,
+            groupClaim({ "claim.name": claim }, `claim ${claim}`)
+        );
+        if (status !== 400) accepted.push(claim);
+    }
+    assert.deepEqual(accepted, []);
 });
 
 const INVALID = {
@@ -531,11 +615,7 @@ const INVALID = {
     "an empty claim.name": { "claim.name": "" },
     "a claim.name with a dot": { "claim.name": "access.groups" },
     "a claim.name with a space after it": { "claim.name": "groups " },
-    "the claim sub": { "claim.name": "sub" },
-    "the claim email": { "claim.name": "email" },
-    "the claim resource_access": { "claim.name": "resource_access" },
-    "a role.client that does not exist": { "role.client": "gone" },
-    "an excluded.group with a space before it": { "excluded.group": " sync-check" }
+    "a role.client that does not exist": { "role.client": "gone" }
 };
 
 for (const [title, config] of Object.entries(INVALID)) {
@@ -559,7 +639,9 @@ for (const clientId of [
         const claims = await signIn(clientId, "oncall");
         assert.ok(!JSON.stringify(claims).includes(ENGINEERING));
         await logged(
-            new RegExp(`WARN.*client ${clientId} of realm ${REALM}.*claim\\.name`)
+            new RegExp(
+                `WARN.*"broken", for client "${clientId}" of realm "${REALM}".*claim\\.name`
+            )
         );
     });
 }
@@ -570,5 +652,7 @@ test("a mapper whose role client is gone writes the ids and logs why", async () 
         await groupsOf(clientId, "admin"),
         everywhere([ENGINEERING, ADMINS])
     );
-    await logged(new RegExp(`WARN.*client ${clientId} of realm ${REALM}.*gone`));
+    await logged(
+        new RegExp(`WARN.*"broken", for client "${clientId}" of realm "${REALM}".*"gone"`)
+    );
 });
