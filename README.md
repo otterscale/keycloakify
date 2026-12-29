@@ -36,6 +36,49 @@ npm run build-keycloak-theme
 Note that by default Keycloakify generates multiple .jar files for different versions of Keycloak.  
 You can customize this behavior, see documentation [here](https://docs.keycloakify.dev/features/compiler-options/keycloakversiontargets).
 
+# Group claim mapper
+
+`group-claim-mapper/` is a Keycloak protocol mapper. It gives an application stable group ids to grant access to, which the built-in mappers cannot: they only write group names and paths, and those change when somebody renames a group.
+
+The mapper runs after every other mapper and replaces one claim with an array of strings:
+
+-   the id of each group the user is in, and of all the parents of that group
+-   the roles of one client, limited to the roles that the scope of the signed-in client allows
+
+A user without groups and roles gets an empty array. Whatever other mappers wrote to the claim is removed, also when they are added later or run because of an optional scope. Group names never get into the claim, so nobody gains access by giving a group the name of a role or the id of another group.
+
+The image holds the mapper at `/otterscale-group-claim-mapper.jar`, next to the theme. Copy it to `/opt/keycloak/providers/` before Keycloak starts, then add a mapper of the type `otterscale-group-claim-mapper` ("Group IDs and Client Roles") to a client or a client scope.
+
+| Setting                                                                                     | Meaning                                                                                                          |
+| ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `claim.name`                                                                                | The claim to replace, for example `groups`. Required. Must be a top-level claim, so dots are not allowed.        |
+| `role.client`                                                                               | Client ID of the client whose roles are added. Empty adds no roles.                                              |
+| `excluded.group`                                                                            | Name of a top-level group to skip, together with every group below it. Empty skips nothing.                      |
+| `access.token.claim`, `id.token.claim`, `userinfo.token.claim`, `introspection.token.claim` | Where to replace the claim. Where it is off, the mapper does nothing and the values of other mappers stay.       |
+| `lightweight.claim`                                                                         | Whether a lightweight access token has the claim as well. Off by default. Token introspection has it either way. |
+
+Keycloak refuses to save a mapper with an invalid `claim.name` or a `role.client` that does not exist. It does not check mappers in a realm import, or mappers that are created together with their client. Such a mapper never makes a login fail:
+
+-   With an invalid `claim.name` it does nothing, so the values of other mappers stay.
+-   With a `role.client` that does not exist it writes the group ids without roles. This also happens when the client is deleted or its client ID changes.
+
+Both log a warning with the name of the mapper for every token.
+
+Each group adds about 52 bytes to a token. The mapper never drops a group, because that would silently take access away. A user in 300 groups gets an access token of about 17 KB, and many HTTP servers refuse headers larger than 8 KB. When groups come from a directory, import only the ones that are used to grant access.
+
+## Building and testing the mapper
+
+You need [Docker](https://docs.docker.com/get-docker/) with BuildKit, and Node.js for the test. Java and Maven are not needed.
+
+```bash
+npm run build-group-claim-mapper # Writes dist_keycloak/otterscale-group-claim-mapper.jar
+npm run test-group-claim-mapper  # Runs Keycloak with the mapper and checks its tokens
+```
+
+## Upgrading Keycloak
+
+The mapper uses internal classes of Keycloak, which can change in any release. **Rebuild and retest it for every Keycloak upgrade, patch releases included:** change the Keycloak version in the first line of `group-claim-mapper/Dockerfile`, run the test, and release a new image. The mapper is compiled against the libraries of that Keycloak image and tested on the same image.
+
 # Initializing the account theme
 
 ```bash
@@ -50,7 +93,7 @@ npx keycloakify initialize-email-theme
 
 # GitHub Actions
 
-The starter comes with a generic GitHub Actions workflow that builds the theme and publishes
+The starter comes with a generic GitHub Actions workflow that builds the theme and the mapper, tests the mapper, and publishes
 the jars [as GitHub releases artifacts](https://github.com/keycloakify/keycloakify-starter/releases/tag/v10.0.0).  
 To release a new version **just update the `package.json` version and push**.
 
