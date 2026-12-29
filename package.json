@@ -11,6 +11,7 @@
         "dev": "vite",
         "build": "tsc && vite build",
         "build-keycloak-theme": "npm run build && keycloakify build",
+        "build-group-claim-mapper": "docker build --output dist_keycloak group-claim-mapper",
         "storybook": "storybook dev -p 6006",
         "format": "prettier . --write"
     },
