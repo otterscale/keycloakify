@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { execFileSync, spawnSync } from "node:child_process";
 import { after, before, test } from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { IMAGE, form, keycloak, mapper, removeContainer } from "./keycloak.js";
 
-const DIRECTORY = fileURLToPath(new URL(".", import.meta.url));
 const CONTAINER = "gm-keycloak-test";
-const BASE = "http://127.0.0.1:18300";
+const { start, logged, request, ok, admin } = keycloak(CONTAINER, 18300);
 const REALM = "test";
 const PASSWORD = "password";
 
@@ -33,13 +30,6 @@ const user = (username, { groups = [], ...roles } = {}) => ({
     credentials: [{ type: "password", value: PASSWORD }],
     groups,
     ...roles
-});
-
-const mapper = (name, protocolMapper, config) => ({
-    name,
-    protocol: "openid-connect",
-    protocolMapper,
-    config
 });
 
 const SWITCHES = {
@@ -185,56 +175,6 @@ const realm = {
     ]
 };
 
-const docker = (...args) => execFileSync("docker", args, { stdio: "inherit" });
-
-const logs = () => {
-    const { stdout, stderr } = spawnSync("docker", ["logs", CONTAINER], {
-        encoding: "utf8"
-    });
-    return stdout + stderr;
-};
-
-async function logged(pattern, deadline = Date.now() + 10_000) {
-    while (!pattern.test(logs())) {
-        assert.ok(Date.now() < deadline, `${pattern} is not in the log:\n${logs()}`);
-        await sleep(200);
-    }
-}
-
-const form = fields => ({ method: "POST", body: new URLSearchParams(fields) });
-
-async function request(path, options) {
-    const response = await fetch(BASE + path, options);
-    const text = await response.text();
-    return { status: response.status, body: text && JSON.parse(text), text };
-}
-
-async function ok(path, options) {
-    const response = await request(path, options);
-    assert.ok(response.status < 300, `${path}: ${response.status} ${response.text}`);
-    return response.body;
-}
-
-async function admin(method, path, body) {
-    const { access_token } = await ok(
-        "/realms/master/protocol/openid-connect/token",
-        form({
-            grant_type: "password",
-            client_id: "admin-cli",
-            username: "admin",
-            password: "admin"
-        })
-    );
-    return request(`/admin/realms${path}`, {
-        method,
-        headers: {
-            Authorization: `Bearer ${access_token}`,
-            "Content-Type": "application/json"
-        },
-        body: JSON.stringify(body)
-    });
-}
-
 let clients = 0;
 
 async function createClient(protocolMappers, settings) {
@@ -301,22 +241,12 @@ const everywhere = groups => ({
 });
 
 before(async () => {
-    spawnSync("docker", ["rm", "--force", "--volumes", CONTAINER]);
-    docker("build", "--target", "test", "--tag", CONTAINER, DIRECTORY);
-    docker(
-        ...["run", "--detach", "--name", CONTAINER],
-        ...["--publish", `${new URL(BASE).host}:8080`],
-        ...["--env", "KC_BOOTSTRAP_ADMIN_USERNAME=admin"],
-        ...["--env", "KC_BOOTSTRAP_ADMIN_PASSWORD=admin"],
-        ...[CONTAINER, "start-dev"]
-    );
-    const deadline = Date.now() + 180_000;
-    await logged(/Listening on:/, deadline);
+    await start(IMAGE, "start-dev");
     const { status, text } = await admin("POST", "", realm);
     assert.equal(status, 201, text);
 });
 
-after(() => docker("rm", "--force", "--volumes", CONTAINER));
+after(() => removeContainer(CONTAINER));
 
 test("puts the ids of the user's groups and of all their parents in the claim", async () => {
     const clientId = await createClient([groupClaim()]);
