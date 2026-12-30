@@ -86,7 +86,7 @@ The admin API, which the admin console uses too, refuses to:
 -   move another group into it, or add a member to a group inside it, as the members of such a group get its access too
 -   make it, or a group inside it, a default group, as every new user would get its access
 
-A group that was a default group before the jar was loaded stays one, and new users still join it. Remove it under **Realm settings** > **User registration** > **Default groups**.
+A group that was a default group before the jar was loaded stays one, and new users still join it. Remove it under **Realm settings** > **User registration** > **Default groups**, then reload the page in the browser: until then, the admin console sends the old default groups with every other change of the realm, and the jar refuses that. Users who have joined stay in the group.
 
 Loading the jar is enough, no mapper has to be added. But the group mapper of the LDAP connection needs these settings:
 

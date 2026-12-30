@@ -654,6 +654,40 @@ test("lets a realm be saved whose default group is a directory's group already",
     }
 });
 
+test("lets an administrator save the realm whose own new group arrives with it", async () => {
+    const { base, addGroup, succeed, group, sync } = await connect("objectGUID", {
+        "mapped.group.attributes": "sAMAccountName,distinguishedName,cn"
+    });
+    await sync();
+    const [{ id: client }] = await succeed("GET", "/clients?clientId=realm-management");
+    const role = await succeed("GET", `/clients/${client}/roles/realm-admin`);
+    const roles = `/groups/${(await group("team")).id}/role-mappings/clients/${client}`;
+    await succeed("POST", roles, [role]);
+    const realm = base.match(/^ou=(.*),/)[1];
+    const { access_token } = await ok(
+        `/realms/${realm}/protocol/openid-connect/token`,
+        form({
+            grant_type: "password",
+            client_id: "admin-cli",
+            username: "alice",
+            password: PASSWORD
+        })
+    );
+    for (const path of ["", "/ui-ext"]) {
+        const arriving = `new${path.replace("/", "-")}`;
+        addGroup(arriving, "alice");
+        await ok(`/admin/realms/${realm}${path}`, {
+            method: "PUT",
+            headers: {
+                Authorization: `Bearer ${access_token}`,
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ displayName: "changed" })
+        });
+        assert.ok(await group(arriving));
+    }
+});
+
 test("lets new users join a directory's group that is a default group", async () => {
     const connection = await connect("entryUUID");
     const { base, call, succeed, group, userId, groupIdsAfterSignIn, sync } = connection;

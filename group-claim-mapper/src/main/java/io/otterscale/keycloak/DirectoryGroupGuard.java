@@ -122,7 +122,9 @@ final class DirectoryGroupGuard implements ProviderEventListener {
 
     private static boolean isNewDefaultGroup(GroupUpdatedEvent update) {
         KeycloakSession session = update.getKeycloakSession();
-        if (!adminRequest(session).matches(SETS_DEFAULT_GROUPS)) {
+        // A new attribute is such an event too, also of a group that arrives from the directory.
+        if (!adminRequest(session).matches(SETS_DEFAULT_GROUPS)
+                || !isDefaultGroup(update.getRealm(), update.getGroup())) {
             return false;
         }
         // Saving a realm removes all default groups and adds them again. Only another transaction
