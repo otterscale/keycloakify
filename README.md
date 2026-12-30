@@ -100,7 +100,7 @@ What the directory changes still arrives. Logins, syncs and imports of a realm a
 
 To delete a group that Keycloak no longer gets from the directory, for example because the connection was removed, add the attribute `missing-since` to it first, with any value, and to every group of a directory inside it. A copy that is left over can have the same DN as a group that is still in use, so do not delete that one in the directory.
 
-**This prevents mistakes, it is no security boundary.** An administrator can remove the attributes of a group first. A workflow with the step `join-group` can add members, and the SCIM API of a realm, which is off by default, does not refuse anything. Keep **Groups Path** of the group mapper at `/`: renaming or moving a Keycloak group that the directory's groups are in is not refused, and gives them all new ids.
+**This prevents mistakes, it is no security boundary.** An administrator can remove the attributes of a group first. A workflow with the step `join-group` can add members, and the SCIM API of a realm, which is off by default, does not refuse anything. At sign-in, mappers can put people in a directory's group too: `hardcoded-ldap-group-mapper` of an LDAP connection, and mappers of an identity provider such as `Hardcoded Group` and `Advanced Claim to Group`. Keep **Groups Path** of the group mapper at `/`: renaming or moving a Keycloak group that the directory's groups are in is not refused, and gives them all new ids.
 
 ## Building and testing the jar
 
