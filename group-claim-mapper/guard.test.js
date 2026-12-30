@@ -338,7 +338,10 @@ for (const identifier of Object.keys(SERVERS)) {
 test("refuses to move a directory's group out of a group, or to delete that group", async () => {
     const { call, succeed, group } = await connect("entryUUID");
     const own = await group("own");
-    const inner = await succeed("POST", `/groups/${own.id}/children`, {
+    const middle = await succeed("POST", `/groups/${own.id}/children`, {
+        name: "middle"
+    });
+    const inner = await succeed("POST", `/groups/${middle.id}/children`, {
         name: randomUUID(),
         attributes: { entryDN: ["cn=inner"] }
     });
@@ -346,13 +349,15 @@ test("refuses to move a directory's group out of a group, or to delete that grou
     await succeed("PUT", `/groups/${own.id}`, { ...own, attributes });
 
     assertRefused(await call("POST", "/groups", inner), "cn=inner", EDITS.moving.instead);
-    assertRefused(
-        await call("DELETE", `/groups/${own.id}`),
-        "cn=inner",
-        EDITS.deleting.instead
-    );
+    for (const { id } of [own, middle]) {
+        assertRefused(
+            await call("DELETE", `/groups/${id}`),
+            "cn=inner",
+            EDITS.deleting.instead
+        );
+    }
     assert.deepEqual(
-        (await succeed("GET", `/groups/${own.id}/children`)).map(child => child.id),
+        (await succeed("GET", `/groups/${middle.id}/children`)).map(child => child.id),
         [inner.id]
     );
 });
@@ -654,11 +659,7 @@ test("lets a realm be saved whose default group is a directory's group already",
     }
 });
 
-test("lets an administrator save the realm whose own new group arrives with it", async () => {
-    const { base, addGroup, succeed, group, sync } = await connect("objectGUID", {
-        "mapped.group.attributes": "sAMAccountName,distinguishedName,cn"
-    });
-    await sync();
+async function signInAliceAsAdministrator({ base, succeed, group }) {
     const [{ id: client }] = await succeed("GET", "/clients?clientId=realm-management");
     const role = await succeed("GET", `/clients/${client}/roles/realm-admin`);
     const roles = `/groups/${(await group("team")).id}/role-mappings/clients/${client}`;
@@ -673,20 +674,69 @@ test("lets an administrator save the realm whose own new group arrives with it",
             password: PASSWORD
         })
     );
-    for (const path of ["", "/ui-ext"]) {
-        const arriving = `new${path.replace("/", "-")}`;
-        addGroup(arriving, "alice");
-        await ok(`/admin/realms/${realm}${path}`, {
-            method: "PUT",
+    return (method, path, body) =>
+        ok(`/admin/realms/${realm}${path}`, {
+            method,
             headers: {
                 Authorization: `Bearer ${access_token}`,
                 "Content-Type": "application/json"
             },
-            body: JSON.stringify({ displayName: "changed" })
+            body: JSON.stringify(body)
         });
+}
+
+test("lets an administrator save the realm whose own new group arrives with it", async () => {
+    const connection = await connect("objectGUID", {
+        "mapped.group.attributes": "sAMAccountName,distinguishedName,cn"
+    });
+    const { addGroup, group, sync } = connection;
+    await sync();
+    const succeedAsAlice = await signInAliceAsAdministrator(connection);
+    for (const path of ["", "/ui-ext"]) {
+        const arriving = `new${path.replace("/", "-")}`;
+        addGroup(arriving, "alice");
+        await succeedAsAlice("PUT", path, { displayName: "changed" });
         assert.ok(await group(arriving));
     }
 });
+
+const CHANGES_BESIDE_A_GROUP_THAT_IS_GONE = {
+    "adds a role to a group": async ({ succeed }, { id }) => [
+        "POST",
+        `/groups/${id}/role-mappings/realm`,
+        [await succeed("GET", "/roles/offline_access")]
+    ],
+    "changes an attribute of a group": (_, team) => [
+        "PUT",
+        `/groups/${team.id}`,
+        { ...team, attributes: { ...team.attributes, note: ["changed"] } }
+    ],
+    "creates a group": () => ["POST", "/groups", { name: "created" }],
+    "deletes another group": async ({ succeed, group }) => {
+        await succeed("POST", "/groups", { name: "other" });
+        return ["DELETE", `/groups/${(await group("other")).id}`];
+    }
+};
+
+for (const [change, request] of Object.entries(CHANGES_BESIDE_A_GROUP_THAT_IS_GONE)) {
+    test(`lets Keycloak delete a group that is gone when an administrator ${change}`, async () => {
+        const connection = await connect("entryUUID", {
+            ...DROP,
+            "preserve.group.inheritance": true
+        });
+        const { base, addGroup, group, sync } = connection;
+        addGroup("old", "bob");
+        await sync();
+        const succeedAsAlice = await signInAliceAsAdministrator(connection);
+        const [method, path, body] = await request(connection, await group("team"));
+        // Keycloak syncs in the request, as alice is in a group that it does not know.
+        addGroup("new", "alice");
+        remove(`cn=old,${base}`);
+        await succeedAsAlice(method, path, body);
+        assert.ok(await group("new"));
+        assert.equal(await group("old"), undefined);
+    });
+}
 
 test("lets new users join a directory's group that is a default group", async () => {
     const connection = await connect("entryUUID");

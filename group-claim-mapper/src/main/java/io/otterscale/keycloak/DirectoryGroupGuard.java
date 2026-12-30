@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.keycloak.http.HttpRequest;
 import org.keycloak.models.GroupModel;
 import org.keycloak.models.GroupModel.GroupEvent;
@@ -34,7 +36,7 @@ final class DirectoryGroupGuard implements ProviderEventListener {
     private static final String CLEANUP_PARENT_PATH = "/otterscale-group-check/";
 
     private static final Pattern ADMIN_PATH = Pattern.compile("/admin/realms/[^/]+?(?:/(.*?))?/?");
-    private static final String CHANGES_GROUPS = "(POST|PUT|DELETE) groups(/.*)?";
+    private static final String RENAMES_OR_MOVES_GROUP = "(POST|PUT) groups(/.*)?";
     private static final String CREATES_USER = "POST users";
     private static final String ADDS_USER_TO_GROUP = "PUT users/[^/]+/groups/[^/]+";
 
@@ -48,7 +50,12 @@ final class DirectoryGroupGuard implements ProviderEventListener {
         if (event instanceof GroupPathChangeEvent change) {
             // The group already has its new name. Keycloak can be set to write a slash in a name as ~/.
             String previousPath = change.getPreviousPath().replace("~/", "/");
-            refuse(change, change.getGroup(), previousPath, CHANGES_GROUPS, "Rename or move it there.");
+            refuse(
+                    change,
+                    change.getGroup(),
+                    previousPath,
+                    RENAMES_OR_MOVES_GROUP,
+                    "Rename or move it there.");
             refuseInside(change, MOVES_GROUP_INTO_ANOTHER, "do not move a group into it.");
         } else if (event instanceof GroupMemberJoinEvent join) {
             GroupModel group = join.getGroup();
@@ -74,7 +81,7 @@ final class DirectoryGroupGuard implements ProviderEventListener {
                     removal,
                     group,
                     group.getName(),
-                    CHANGES_GROUPS,
+                    deletesGroupOrParent(group),
                     "Delete it there if nobody uses it any more."
                             + " If only this copy in Keycloak is left over, give it the attribute "
                             + CLEANUP_MARK
@@ -110,6 +117,13 @@ final class DirectoryGroupGuard implements ProviderEventListener {
             throw ErrorResponse.error(
                     "The group " + dn + " comes from AD or LDAP. " + instead, Status.BAD_REQUEST);
         }
+    }
+
+    // Keycloak can sync during any request, and then deletes groups that are gone from the directory.
+    private static String deletesGroupOrParent(GroupModel group) {
+        return Stream.iterate(group, Objects::nonNull, GroupModel::getParent)
+                .map(each -> "DELETE groups/" + Pattern.quote(each.getId()))
+                .collect(Collectors.joining("|"));
     }
 
     private static boolean isDefaultGroup(GroupMemberJoinEvent join) {
