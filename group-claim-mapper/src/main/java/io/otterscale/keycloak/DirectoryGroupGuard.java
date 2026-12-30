@@ -17,18 +17,18 @@ import org.keycloak.provider.ProviderEvent;
 import org.keycloak.provider.ProviderEventListener;
 import org.keycloak.services.ErrorResponse;
 
-/**
- * Refuses what an administrator changes in Keycloak about a group of an AD or LDAP server. The
- * change does not reach the server, and the access given to the group no longer fits its members.
- */
 final class DirectoryGroupGuard implements ProviderEventListener {
 
     private static final List<String> DN_ATTRIBUTES = List.of("distinguishedName", "entryDN");
 
-    /** An objectGUID in base64, which can have slashes, or an entryUUID, also at the end of a path. */
-    private static final Pattern IDENTIFIER =
-            Pattern.compile(
-                    "(.*/)?([0-9A-Za-z+/]{22}==|[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})");
+    private static final String OBJECT_GUID_IN_BASE64 = "[0-9A-Za-z+/]{22}==";
+    private static final String ENTRY_UUID =
+            "[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}";
+    private static final Pattern IDENTIFIER_OR_PATH_TO_ONE =
+            Pattern.compile("(.*/)?(" + OBJECT_GUID_IN_BASE64 + "|" + ENTRY_UUID + ")");
+
+    private static final String CLEANUP_MARK = "missing-since";
+    private static final String CLEANUP_PARENT_PATH = "/otterscale-group-check/";
 
     @Override
     public void onEvent(ProviderEvent event) {
@@ -38,14 +38,13 @@ final class DirectoryGroupGuard implements ProviderEventListener {
             refuse(change, previousPath, "groups", "Rename or move it there.");
         } else if (event instanceof GroupMemberJoinEvent join) {
             refuse(join, join.getGroup().getName(), "users", "Add members to it there.");
-        } else if (event instanceof GroupRemovedEvent removal && !isLeftover(removal.getGroup())) {
+        } else if (event instanceof GroupRemovedEvent removal && !isForCleanup(removal.getGroup())) {
             refuse(removal, removal.getGroup().getName(), "groups", "Delete it there.");
         }
     }
 
-    /** Leaves the request for last: a sync has none, and a login or an import has another one. */
     private static void refuse(GroupEvent event, String name, String resource, String instead) {
-        if (!IDENTIFIER.matcher(name).matches()) {
+        if (!IDENTIFIER_OR_PATH_TO_ONE.matcher(name).matches()) {
             return;
         }
         String dn =
@@ -60,10 +59,9 @@ final class DirectoryGroupGuard implements ProviderEventListener {
         }
     }
 
-    /** Whether the group is one that a cleanup of groups that are gone from the server deletes. */
-    private static boolean isLeftover(GroupModel group) {
-        return group.getFirstAttribute("missing-since") != null
-                || KeycloakModelUtils.buildGroupPath(group).startsWith("/otterscale-group-check/");
+    private static boolean isForCleanup(GroupModel group) {
+        return group.getFirstAttribute(CLEANUP_MARK) != null
+                || KeycloakModelUtils.buildGroupPath(group).startsWith(CLEANUP_PARENT_PATH);
     }
 
     /** A request about users can make Keycloak sync groups, so that is no change of the groups. */
@@ -71,7 +69,7 @@ final class DirectoryGroupGuard implements ProviderEventListener {
         HttpRequest request;
         try {
             request = session.getContext().getHttpRequest();
-        } catch (ContextNotActiveException e) {
+        } catch (ContextNotActiveException noRequest) {
             return false;
         }
         String path = request.getUri().getPath();

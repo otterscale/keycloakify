@@ -11,7 +11,6 @@ const OPENLDAP = "gm-openldap-guard-test";
 const PASSWORD = "password";
 const ADMIN_DN = "cn=admin,dc=test";
 
-// The other tests run Keycloak without a path before /admin.
 const { start, ok, admin } = keycloak(KEYCLOAK, 18301, "/auth");
 
 const SLAPD_CONF = `
@@ -32,14 +31,12 @@ directory /tmp
 dbnosync
 `;
 
-/** What Keycloak reads from each kind of server, by the attribute that names the groups. */
 const SERVERS = {
     objectGUID: { vendor: "ad", name: "sAMAccountName", dn: "distinguishedName" },
     entryUUID: { vendor: "other", name: "cn", dn: "entryDN" }
 };
 
-/** Has slashes in base64, as one objectGUID in four has. */
-const objectGUID = () => randomBytes(16).fill(0xff, 6, 9).toString("base64");
+const objectGUIDWithSlashes = () => randomBytes(16).fill(0xff, 6, 9).toString("base64");
 
 const ldap = ldif =>
     execFileSync(
@@ -67,10 +64,6 @@ const userAttribute = (name, ldapAttribute) =>
         "read.only": true
     });
 
-/**
- * Makes a directory with the users alice and bob and the group team, which has alice, and
- * a realm that has the directory and the group own.
- */
 async function connect(identifier, groupSettings) {
     const realm = `realm-${randomUUID()}`;
     const base = `ou=${realm},dc=test`;
@@ -80,7 +73,7 @@ async function connect(identifier, groupSettings) {
     const entry = (rdn, objectClass, attributes) => `dn: ${rdn},${base}
 objectClass: ${objectClass}
 objectClass: extensibleObject
-objectGUID:: ${objectGUID()}
+objectGUID:: ${objectGUIDWithSlashes()}
 distinguishedName: ${rdn},${base}
 ${attributes}
 
@@ -196,7 +189,6 @@ ${attributes}
             }
         },
 
-        /** The top-level group with this name, in the directory or in Keycloak. */
         async group(value) {
             const groups = await succeed("GET", "/groups?briefRepresentation=false");
             return groups.find(
@@ -209,8 +201,7 @@ ${attributes}
             return users[0]?.id;
         },
 
-        /** The ids of the groups that a user has after signing in. */
-        async signIn(username) {
+        async groupIdsAfterSignIn(username) {
             const { access_token } = await ok(
                 `/realms/${realm}/protocol/openid-connect/token`,
                 form({
@@ -317,13 +308,13 @@ after(() => {
 for (const identifier of Object.keys(SERVERS)) {
     test(`refuses changes of a group that is named by its ${identifier}`, async t => {
         const directory = await connect(identifier);
-        const { base, call, succeed, group, signIn, sync } = directory;
+        const { base, call, succeed, group, groupIdsAfterSignIn, sync } = directory;
         await sync();
         const { id } = await group("team");
         const state = async () => ({
             group: await succeed("GET", `/groups/${id}`),
-            alice: await signIn("alice"),
-            bob: await signIn("bob"),
+            alice: await groupIdsAfterSignIn("alice"),
+            bob: await groupIdsAfterSignIn("bob"),
             users: (await succeed("GET", "/users")).map(user => user.username).sort()
         });
         const before = await state();
@@ -424,7 +415,8 @@ test("allows what a cleanup of groups that are gone does", async () => {
 
 for (const identifier of Object.keys(SERVERS)) {
     test(`takes over what changes in a directory with ${identifier}`, async () => {
-        const { base, addGroup, group, signIn, sync } = await connect(identifier);
+        const { base, addGroup, group, groupIdsAfterSignIn, sync } =
+            await connect(identifier);
         await sync();
         const { id } = await group("team");
 
@@ -447,8 +439,11 @@ member: uid=bob,${base}
         addGroup("new", "bob");
         await sync();
         assert.equal((await group("squad")).id, id);
-        assert.deepEqual(await signIn("alice"), [id]);
-        assert.deepEqual(await signIn("bob"), [id, (await group("new")).id].sort());
+        assert.deepEqual(await groupIdsAfterSignIn("alice"), [id]);
+        assert.deepEqual(
+            await groupIdsAfterSignIn("bob"),
+            [id, (await group("new")).id].sort()
+        );
     });
 }
 
@@ -502,15 +497,15 @@ test("lets Keycloak sync in the background", async () => {
 });
 
 test("lets a new user sign in when a directory's group is a default group", async () => {
-    const { succeed, group, signIn, sync } = await connect("entryUUID");
+    const { succeed, group, groupIdsAfterSignIn, sync } = await connect("entryUUID");
     await sync();
     const { id } = await group("team");
     await succeed("PUT", `/default-groups/${id}`);
-    assert.deepEqual(await signIn("bob"), [id]);
+    assert.deepEqual(await groupIdsAfterSignIn("bob"), [id]);
 });
 
 test("lets Keycloak import users with their groups", async () => {
-    const { addGroup, succeed, group, userId, signIn, sync } = await connect(
+    const { addGroup, succeed, group, userId, groupIdsAfterSignIn, sync } = await connect(
         "entryUUID",
         {
             mode: "IMPORT"
@@ -525,7 +520,7 @@ test("lets Keycloak import users with their groups", async () => {
         groups.map(group => group.id),
         [id]
     );
-    assert.deepEqual(await signIn("bob"), [(await group("other")).id]);
+    assert.deepEqual(await groupIdsAfterSignIn("bob"), [(await group("other")).id]);
 });
 
 test("keeps the groups when a directory is disconnected", async () => {

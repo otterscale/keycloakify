@@ -21,7 +21,6 @@ export const mapper = (name, protocolMapper, config) => ({
 
 export const form = fields => ({ method: "POST", body: new URLSearchParams(fields) });
 
-/** A Keycloak with the jar of this directory, in a container. */
 export function keycloak(container, port, relativePath = "") {
     const host = `127.0.0.1:${port}`;
 
