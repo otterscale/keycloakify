@@ -355,6 +355,52 @@ test("refuses to move a directory's group out of a group, or to delete that grou
     );
 });
 
+test("refuses to give a directory's group members through a group inside it", async () => {
+    const { base, call, succeed, group, userId, groupIdsAfterSignIn, sync } =
+        await connect("objectGUID");
+    await sync();
+    const team = await group("team");
+    const inner = await succeed("POST", `/groups/${team.id}/children`, { name: "inner" });
+    const innermost = await succeed("POST", `/groups/${inner.id}/children`, {
+        name: "innermost"
+    });
+    const own = await group("own");
+    const bob = await userId("bob");
+    await succeed("PUT", `/users/${bob}/groups/${own.id}`);
+
+    const reason = "Members of a group inside it get its access too, so";
+    for (const { id, path } of [inner, innermost]) {
+        const user = { username: "new", groups: [path] };
+        for (const request of [
+            ["PUT", `/users/${bob}/groups/${id}`],
+            ["POST", "/users", user]
+        ]) {
+            const instead = `${reason} add them there.`;
+            assertRefused(await call(...request), `cn=team,${base}`, instead);
+        }
+        assertRefused(
+            await call("POST", `/groups/${id}/children`, own),
+            `cn=team,${base}`,
+            `${reason} do not move a group into it.`
+        );
+    }
+    assertRefused(
+        await call("POST", `/groups/${team.id}/children`, own),
+        `cn=team,${base}`,
+        `${reason} do not move a group into it.`
+    );
+    assert.deepEqual(await groupIdsAfterSignIn("bob"), [own.id]);
+    assert.equal(await userId("new"), undefined);
+
+    await succeed("PUT", `/groups/${innermost.id}`, { ...innermost, name: "renamed" });
+    await succeed("POST", "/groups", inner);
+    await succeed("PUT", `/users/${bob}/groups/${innermost.id}`);
+    assert.deepEqual(
+        await groupIdsAfterSignIn("bob"),
+        [own.id, inner.id, innermost.id].sort()
+    );
+});
+
 for (const [title, group] of Object.entries({
     "has the name of a directory's group, but no DN": { name: randomUUID() },
     "has a DN, but no identifier as its name": {

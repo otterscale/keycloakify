@@ -36,22 +36,29 @@ final class DirectoryGroupGuard implements ProviderEventListener {
     private static final String CREATES_USER = "POST users";
     private static final String ADDS_USER_TO_GROUP = "PUT users/[^/]+/groups/[^/]+";
 
+    private static final String MOVES_GROUP_INTO_ANOTHER = "POST groups/[^/]+/children";
+
     @Override
     public void onEvent(ProviderEvent event) {
         if (event instanceof GroupPathChangeEvent change) {
             // The group already has its new name. Keycloak can be set to write a slash in a name as ~/.
             String previousPath = change.getPreviousPath().replace("~/", "/");
-            refuse(change, previousPath, CHANGES_GROUPS, "Rename or move it there.");
+            refuse(change, change.getGroup(), previousPath, CHANGES_GROUPS, "Rename or move it there.");
+            refuseInside(change, MOVES_GROUP_INTO_ANOTHER, "do not move a group into it.");
         } else if (event instanceof GroupMemberJoinEvent join) {
+            GroupModel group = join.getGroup();
             String requests =
                     isDefaultGroup(join)
                             ? ADDS_USER_TO_GROUP
                             : ADDS_USER_TO_GROUP + "|" + CREATES_USER;
-            refuse(join, join.getGroup().getName(), requests, "Add members to it there.");
+            refuse(join, group, group.getName(), requests, "Add members to it there.");
+            refuseInside(join, requests, "add them there.");
         } else if (event instanceof GroupRemovedEvent removal && !isForCleanup(removal.getGroup())) {
+            GroupModel group = removal.getGroup();
             refuse(
                     removal,
-                    removal.getGroup().getName(),
+                    group,
+                    group.getName(),
                     CHANGES_GROUPS,
                     "Delete it there. If Keycloak no longer gets it from there, give it the attribute "
                             + CLEANUP_MARK
@@ -59,13 +66,27 @@ final class DirectoryGroupGuard implements ProviderEventListener {
         }
     }
 
-    private static void refuse(GroupEvent event, String name, String requests, String instead) {
+    private static void refuseInside(GroupEvent event, String requests, String instead) {
+        for (GroupModel parent = event.getGroup().getParent();
+                parent != null;
+                parent = parent.getParent()) {
+            refuse(
+                    event,
+                    parent,
+                    parent.getName(),
+                    requests,
+                    "Members of a group inside it get its access too, so " + instead);
+        }
+    }
+
+    private static void refuse(
+            GroupEvent event, GroupModel group, String name, String requests, String instead) {
         if (!IDENTIFIER_OR_PATH_TO_ONE.matcher(name).matches()) {
             return;
         }
         String dn =
                 DN_ATTRIBUTES.stream()
-                        .map(event.getGroup()::getFirstAttribute)
+                        .map(group::getFirstAttribute)
                         .filter(Objects::nonNull)
                         .findFirst()
                         .orElse(null);
