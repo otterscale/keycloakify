@@ -1,6 +1,6 @@
 {
     "name": "otterscale-keycloakify",
-    "version": "1.2.7",
+    "version": "1.3.0",
     "description": "Keycloakify for OtterScale",
     "repository": {
         "type": "git",
@@ -11,6 +11,8 @@
         "dev": "vite",
         "build": "tsc && vite build",
         "build-keycloak-theme": "npm run build && keycloakify build",
+        "build-group-claim-mapper": "docker build --output dist_keycloak group-claim-mapper",
+        "test-group-claim-mapper": "node --test group-claim-mapper/test.js group-claim-mapper/guard.test.js",
         "storybook": "storybook dev -p 6006",
         "format": "prettier . --write"
     },

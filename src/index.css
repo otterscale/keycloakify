@@ -4,6 +4,9 @@
 @import "@fontsource/geist-mono";
 @import "@fontsource/noto-sans-tc";
 
+/* Java code: words like "static" would add unused classes to the theme. */
+@source not "../group-claim-mapper";
+
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
