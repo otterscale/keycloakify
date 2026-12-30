@@ -582,13 +582,86 @@ test("lets Keycloak sync in the background", async () => {
     }
 });
 
+const NOT_A_DEFAULT_GROUP = {
+    team: "Every new user would get its access, so do not make it a default group.",
+    inner: "Members of a group inside it get its access too, so do not make it a default group."
+};
+
+const SETS_DEFAULT_GROUP = {
+    "setting it": ({ id }) => ["PUT", `/default-groups/${id}`],
+    "saving the realm": ({ path }) => ["PUT", "", { defaultGroups: ["/own", path] }],
+    "saving the realm in the admin console": ({ path }) => [
+        "PUT",
+        "/ui-ext",
+        { defaultGroups: ["/own", path] }
+    ]
+};
+
+for (const nameAttribute of ["entryUUID", "objectGUID"]) {
+    for (const [way, request] of Object.entries(SETS_DEFAULT_GROUP)) {
+        test(`refuses a directory's group as a default group by ${way}, ${nameAttribute}`, async () => {
+            const { base, call, succeed, group, sync } = await connect(nameAttribute);
+            await sync();
+            const team = await group("team");
+            const inner = await succeed("POST", `/groups/${team.id}/children`, {
+                name: "inner"
+            });
+            const own = await group("own");
+            await succeed("PUT", `/default-groups/${own.id}`);
+            for (const [refused, instead] of [
+                [team, NOT_A_DEFAULT_GROUP.team],
+                [inner, NOT_A_DEFAULT_GROUP.inner]
+            ]) {
+                assertRefused(
+                    await call(...request(refused)),
+                    `cn=team,${base}`,
+                    instead
+                );
+                const defaults = await succeed("GET", "/default-groups");
+                assert.deepEqual(
+                    defaults.map(group => group.id),
+                    [own.id]
+                );
+            }
+        });
+    }
+}
+
+// Without its DN the jar does not know the group, as before the jar was loaded.
+async function setDefaultBeforeTheJar({ succeed }, directoryGroup, defaultGroup) {
+    const { id, attributes } = directoryGroup;
+    await succeed("PUT", `/groups/${id}`, { ...directoryGroup, attributes: {} });
+    await succeed("PUT", `/default-groups/${defaultGroup.id}`);
+    await succeed("PUT", `/groups/${id}`, { ...directoryGroup, attributes });
+}
+
+test("lets a realm be saved whose default group is a directory's group already", async () => {
+    const connection = await connect("entryUUID");
+    const { succeed, group, sync } = connection;
+    await sync();
+    const team = await group("team");
+    await setDefaultBeforeTheJar(connection, team, team);
+    const realm = await succeed("GET", "");
+    assert.deepEqual(realm.defaultGroups, [team.path]);
+    for (const path of ["", "/ui-ext"]) {
+        await succeed("PUT", path, { ...realm, displayName: `saved by ${path}` });
+        assert.equal((await succeed("GET", "")).displayName, `saved by ${path}`);
+        const defaults = await succeed("GET", "/default-groups");
+        assert.deepEqual(
+            defaults.map(group => group.id),
+            [team.id]
+        );
+    }
+});
+
 test("lets new users join a directory's group that is a default group", async () => {
-    const { base, call, succeed, group, userId, groupIdsAfterSignIn, sync } =
-        await connect("entryUUID");
+    const connection = await connect("entryUUID");
+    const { base, call, succeed, group, userId, groupIdsAfterSignIn, sync } = connection;
     await sync();
     await succeed("POST", "/users", { username: "existing" });
-    const { id } = await group("team");
-    await succeed("PUT", `/default-groups/${id}`);
+    const team = await group("team");
+    const { id } = team;
+    await setDefaultBeforeTheJar(connection, team, team);
     assertRefused(
         await call("PUT", `/users/${await userId("existing")}/groups/${id}`),
         `cn=team,${base}`,
@@ -605,11 +678,12 @@ test("lets new users join a directory's group that is a default group", async ()
 });
 
 test("lets new users join a default group inside a directory's group", async () => {
-    const { succeed, group, sync } = await connect("entryUUID");
+    const connection = await connect("entryUUID");
+    const { succeed, group, sync } = connection;
     await sync();
     const team = await group("team");
     const inner = await succeed("POST", `/groups/${team.id}/children`, { name: "inner" });
-    await succeed("PUT", `/default-groups/${inner.id}`);
+    await setDefaultBeforeTheJar(connection, team, inner);
     await succeed("POST", "/users", { username: "local" });
 });
 

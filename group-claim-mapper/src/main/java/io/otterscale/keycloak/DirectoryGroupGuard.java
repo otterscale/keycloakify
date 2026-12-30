@@ -12,7 +12,9 @@ import org.keycloak.models.GroupModel.GroupEvent;
 import org.keycloak.models.GroupModel.GroupMemberJoinEvent;
 import org.keycloak.models.GroupModel.GroupPathChangeEvent;
 import org.keycloak.models.GroupModel.GroupRemovedEvent;
+import org.keycloak.models.GroupModel.GroupUpdatedEvent;
 import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.RealmModel;
 import org.keycloak.models.utils.KeycloakModelUtils;
 import org.keycloak.provider.ProviderEvent;
 import org.keycloak.provider.ProviderEventListener;
@@ -31,10 +33,13 @@ final class DirectoryGroupGuard implements ProviderEventListener {
     private static final String CLEANUP_MARK = "missing-since";
     private static final String CLEANUP_PARENT_PATH = "/otterscale-group-check/";
 
-    private static final Pattern ADMIN_PATH = Pattern.compile("/admin/realms/[^/]+/(.*?)/?");
+    private static final Pattern ADMIN_PATH = Pattern.compile("/admin/realms/[^/]+?(?:/(.*?))?/?");
     private static final String CHANGES_GROUPS = "(POST|PUT|DELETE) groups(/.*)?";
     private static final String CREATES_USER = "POST users";
     private static final String ADDS_USER_TO_GROUP = "PUT users/[^/]+/groups/[^/]+";
+
+    // Saving a realm sends its default groups too, with ui-ext in the admin console.
+    private static final String SETS_DEFAULT_GROUPS = "PUT (ui-ext|default-groups/[^/]+)?";
 
     private static final String MOVES_GROUP_INTO_ANOTHER = "POST groups/[^/]+/children";
 
@@ -53,6 +58,16 @@ final class DirectoryGroupGuard implements ProviderEventListener {
                             : ADDS_USER_TO_GROUP + "|" + CREATES_USER;
             refuse(join, group, group.getName(), requests, "Add members to it there.");
             refuseInside(join, requests, "add them in AD or LDAP instead.");
+        } else if (event instanceof GroupUpdatedEvent update && isNewDefaultGroup(update)) {
+            GroupModel group = update.getGroup();
+            String instead = "do not make it a default group.";
+            refuse(
+                    update,
+                    group,
+                    group.getName(),
+                    SETS_DEFAULT_GROUPS,
+                    "Every new user would get its access, so " + instead);
+            refuseInside(update, SETS_DEFAULT_GROUPS, instead);
         } else if (event instanceof GroupRemovedEvent removal && !isForCleanup(removal.getGroup())) {
             GroupModel group = removal.getGroup();
             refuse(
@@ -98,8 +113,26 @@ final class DirectoryGroupGuard implements ProviderEventListener {
     }
 
     private static boolean isDefaultGroup(GroupMemberJoinEvent join) {
-        String id = join.getGroup().getId();
-        return join.getRealm().getDefaultGroupsStream().anyMatch(group -> group.getId().equals(id));
+        return isDefaultGroup(join.getRealm(), join.getGroup());
+    }
+
+    private static boolean isDefaultGroup(RealmModel realm, GroupModel group) {
+        return realm.getDefaultGroupsStream().anyMatch(each -> each.getId().equals(group.getId()));
+    }
+
+    private static boolean isNewDefaultGroup(GroupUpdatedEvent update) {
+        KeycloakSession session = update.getKeycloakSession();
+        if (!adminRequest(session).matches(SETS_DEFAULT_GROUPS)) {
+            return false;
+        }
+        // Saving a realm removes all default groups and adds them again. Only another transaction
+        // still sees the ones from before, which must not stop the realm from being saved.
+        return !KeycloakModelUtils.runJobInTransactionWithResult(
+                session.getKeycloakSessionFactory(),
+                before ->
+                        isDefaultGroup(
+                                before.realms().getRealm(update.getRealm().getId()),
+                                update.getGroup()));
     }
 
     private static boolean isForCleanup(GroupModel group) {
@@ -115,6 +148,8 @@ final class DirectoryGroupGuard implements ProviderEventListener {
             return "";
         }
         Matcher path = ADMIN_PATH.matcher(request.getUri().getPath());
-        return path.matches() ? request.getHttpMethod() + " " + path.group(1) : "";
+        return path.matches()
+                ? request.getHttpMethod() + " " + Objects.requireNonNullElse(path.group(1), "")
+                : "";
     }
 }

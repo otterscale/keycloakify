@@ -78,12 +78,15 @@ Keycloak then answers with the status 400, leaves everything as it was, and says
 
 > The group CN=ml-team,OU=Groups,DC=example,DC=com comes from AD or LDAP. Rename or move it there.
 
-The `groups` and `users` endpoints of the admin API, which the admin console uses too, refuse to:
+The admin API, which the admin console uses too, refuses to:
 
 -   rename the group, or move it
--   add a member to it, also when creating a user. When it is a default group, new users still join it
+-   add a member to it, also when creating a user
 -   delete it, or a group that it is in
--   move another group into it, or add a member to a group inside it, as the members of such a group get its access too. When the inner group is a default group, new users still join it
+-   move another group into it, or add a member to a group inside it, as the members of such a group get its access too
+-   make it, or a group inside it, a default group, as every new user would get its access
+
+A group that was a default group before the jar was loaded stays one, and new users still join it. Remove it under **Realm settings** > **User registration** > **Default groups**.
 
 Loading the jar is enough, no mapper has to be added. But the group mapper of the LDAP connection needs these settings:
 
