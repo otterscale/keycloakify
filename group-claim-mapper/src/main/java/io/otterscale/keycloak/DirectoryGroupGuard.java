@@ -52,7 +52,7 @@ final class DirectoryGroupGuard implements ProviderEventListener {
                             ? ADDS_USER_TO_GROUP
                             : ADDS_USER_TO_GROUP + "|" + CREATES_USER;
             refuse(join, group, group.getName(), requests, "Add members to it there.");
-            refuseInside(join, requests, "add them there.");
+            refuseInside(join, requests, "add them in AD or LDAP instead.");
         } else if (event instanceof GroupRemovedEvent removal && !isForCleanup(removal.getGroup())) {
             GroupModel group = removal.getGroup();
             refuse(
@@ -60,7 +60,8 @@ final class DirectoryGroupGuard implements ProviderEventListener {
                     group,
                     group.getName(),
                     CHANGES_GROUPS,
-                    "Delete it there. If Keycloak no longer gets it from there, give it the attribute "
+                    "Delete it there if nobody uses it any more."
+                            + " If only this copy in Keycloak is left over, give it the attribute "
                             + CLEANUP_MARK
                             + " first.");
         }
@@ -106,7 +107,6 @@ final class DirectoryGroupGuard implements ProviderEventListener {
                 || KeycloakModelUtils.buildGroupPath(group).startsWith(CLEANUP_PARENT_PATH);
     }
 
-    /** Such as "PUT groups/id", or nothing when no administrator asked for what happens. */
     private static String adminRequest(KeycloakSession session) {
         HttpRequest request;
         try {

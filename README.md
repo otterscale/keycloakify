@@ -72,7 +72,7 @@ Each group adds about 52 bytes to a token. The mapper never shortens the list be
 
 ## Groups of a directory
 
-The jar also keeps administrators from changing in Keycloak which groups of an AD or LDAP server there are, and who is in them. Such a change does not reach the directory, and Keycloak knows the group by its name and place only. After somebody renames, moves or deletes it, the next sync or login makes the group again with another id, so its members lose the access given to the old one. A member who is added in Keycloak has access that nobody sees in the directory. Roles and attributes of the group can still be changed.
+The jar also keeps administrators from renaming, moving or deleting a group of an AD or LDAP server in Keycloak, and from adding members to it. Such a change does not reach the directory, and Keycloak knows the group by its name and place only. After somebody renames, moves or deletes it, the next sync or login makes the group again with another id, so its members lose the access given to the old one. A member who is added in Keycloak has access that nobody sees in the directory. Roles and attributes of the group can still be changed.
 
 Keycloak then answers with the status 400, leaves everything as it was, and says where to make the change:
 
@@ -89,13 +89,13 @@ Loading the jar is enough, no mapper has to be added. But the group mapper of th
 
 -   **Group Name LDAP Attribute**: `objectGUID` for AD, or `entryUUID`. The jar knows the groups by such a name.
 -   **Mapped Group Attributes**: `distinguishedName` or `entryDN` has to be in it, spelled like this.
--   **Mode**: `READ_ONLY`. With `LDAP_ONLY`, Keycloak adds a member to the directory's group in the directory, and the jar does not refuse it. With `IMPORT`, creating a user who exists in the directory can fail with the message above instead of saying that the user exists.
+-   **Mode**: `READ_ONLY`. With `LDAP_ONLY`, the jar does not refuse to add a user of the directory, and Keycloak tries to change the group in the directory. With `IMPORT`, creating a user who exists in the directory can fail with such a message instead of saying that the user exists.
 
 Set the connection to **Edit mode** `READ_ONLY` too. With `WRITABLE`, a user can stay in the directory whose creation was refused.
 
 What the directory changes still arrives. Logins, syncs and imports of a realm are never refused, nor is a partial import, which can overwrite a group. The cleanup job of the otterscale chart has to delete two kinds of groups, so these can be deleted: those with the attribute `missing-since`, which marks groups that are gone from the directory, and those inside the top-level group `otterscale-group-check`, where the job makes copies of the current groups to compare.
 
-To delete a group that Keycloak no longer gets from the directory, for example because the connection was removed, add the attribute `missing-since` to it first, with any value, and to every group of a directory inside it.
+To delete a group that Keycloak no longer gets from the directory, for example because the connection was removed, add the attribute `missing-since` to it first, with any value, and to every group of a directory inside it. A copy that is left over can have the same DN as a group that is still in use, so do not delete that one in the directory.
 
 **This prevents mistakes, it is no security boundary.** An administrator can remove the attributes of a group first. A workflow with the step `join-group` can add members, and the SCIM API of a realm, which is off by default, does not refuse anything. Keep **Groups Path** of the group mapper at `/`: renaming or moving a Keycloak group that the directory's groups are in is not refused, and gives them all new ids.
 

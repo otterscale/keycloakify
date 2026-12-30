@@ -245,7 +245,7 @@ const EDITS = {
     },
     deleting: {
         instead:
-            "Delete it there. If Keycloak no longer gets it from there, give it the attribute missing-since first.",
+            "Delete it there if nobody uses it any more. If only this copy in Keycloak is left over, give it the attribute missing-since first.",
         request: (_, { id }) => ["DELETE", `/groups/${id}`]
     }
 };
@@ -342,6 +342,8 @@ test("refuses to move a directory's group out of a group, or to delete that grou
         name: randomUUID(),
         attributes: { entryDN: ["cn=inner"] }
     });
+    const attributes = { "missing-since": ["2026-01-01"] };
+    await succeed("PUT", `/groups/${own.id}`, { ...own, attributes });
 
     assertRefused(await call("POST", "/groups", inner), "cn=inner", EDITS.moving.instead);
     assertRefused(
@@ -355,7 +357,7 @@ test("refuses to move a directory's group out of a group, or to delete that grou
     );
 });
 
-test("refuses to give a directory's group members through a group inside it", async () => {
+test("refuses to add members to a directory's group through a group inside it", async () => {
     const { base, call, succeed, group, userId, groupIdsAfterSignIn, sync } =
         await connect("objectGUID");
     await sync();
@@ -375,7 +377,7 @@ test("refuses to give a directory's group members through a group inside it", as
             ["PUT", `/users/${bob}/groups/${id}`],
             ["POST", "/users", user]
         ]) {
-            const instead = `${reason} add them there.`;
+            const instead = `${reason} add them in AD or LDAP instead.`;
             assertRefused(await call(...request), `cn=team,${base}`, instead);
         }
         assertRefused(
@@ -389,10 +391,17 @@ test("refuses to give a directory's group members through a group inside it", as
         `cn=team,${base}`,
         `${reason} do not move a group into it.`
     );
+    assertRefused(
+        await call("PUT", `/users/${bob}/groups/${team.id}/`),
+        `cn=team,${base}`,
+        EDITS["adding a member to"].instead
+    );
     assert.deepEqual(await groupIdsAfterSignIn("bob"), [own.id]);
     assert.equal(await userId("new"), undefined);
 
     await succeed("PUT", `/groups/${innermost.id}`, { ...innermost, name: "renamed" });
+    const extra = await succeed("POST", `/groups/${team.id}/children`, { name: "extra" });
+    await succeed("DELETE", `/groups/${extra.id}`);
     await succeed("POST", "/groups", inner);
     await succeed("PUT", `/users/${bob}/groups/${innermost.id}`);
     assert.deepEqual(
@@ -574,11 +583,17 @@ test("lets Keycloak sync in the background", async () => {
 });
 
 test("lets new users join a directory's group that is a default group", async () => {
-    const { call, succeed, group, userId, groupIdsAfterSignIn, sync } =
+    const { base, call, succeed, group, userId, groupIdsAfterSignIn, sync } =
         await connect("entryUUID");
     await sync();
+    await succeed("POST", "/users", { username: "existing" });
     const { id } = await group("team");
     await succeed("PUT", `/default-groups/${id}`);
+    assertRefused(
+        await call("PUT", `/users/${await userId("existing")}/groups/${id}`),
+        `cn=team,${base}`,
+        EDITS["adding a member to"].instead
+    );
     await succeed("POST", "/users", { username: "local" });
     const groups = await succeed("GET", `/users/${await userId("local")}/groups`);
     assert.deepEqual(
@@ -587,6 +602,27 @@ test("lets new users join a directory's group that is a default group", async ()
     );
     assert.equal((await call("POST", "/users", { username: "bob" })).status, 409);
     assert.deepEqual(await groupIdsAfterSignIn("bob"), [id]);
+});
+
+test("lets new users join a default group inside a directory's group", async () => {
+    const { succeed, group, sync } = await connect("entryUUID");
+    await sync();
+    const team = await group("team");
+    const inner = await succeed("POST", `/groups/${team.id}/children`, { name: "inner" });
+    await succeed("PUT", `/default-groups/${inner.id}`);
+    await succeed("POST", "/users", { username: "local" });
+});
+
+test("refuses to create a user in a directory's group when another is a default", async () => {
+    const { base, call, succeed, group, sync } = await connect("entryUUID");
+    await sync();
+    await succeed("PUT", `/default-groups/${(await group("own")).id}`);
+    const { path } = await group("team");
+    assertRefused(
+        await call("POST", "/users", { username: "new", groups: [path] }),
+        `cn=team,${base}`,
+        EDITS["creating a user in"].instead
+    );
 });
 
 test("lets Keycloak import users with their groups", async () => {
