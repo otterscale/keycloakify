@@ -83,7 +83,7 @@ The `groups` and `users` endpoints of the admin API, which the admin console use
 -   rename the group, or move it
 -   add a member to it, also when creating a user. When it is a default group, new users still join it
 -   delete it, or a group that it is in
--   move another group into it, or add a member to a group inside it, as the members of such a group get its access too
+-   move another group into it, or add a member to a group inside it, as the members of such a group get its access too. When the inner group is a default group, new users still join it
 
 Loading the jar is enough, no mapper has to be added. But the group mapper of the LDAP connection needs these settings:
 
