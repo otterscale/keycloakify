@@ -36,7 +36,8 @@ const SERVERS = {
     entryUUID: { vendor: "other", name: "cn", dn: "entryDN" }
 };
 
-const objectGUIDWithSlashes = () => randomBytes(16).fill(0xff, 6, 9).toString("base64");
+const objectGUIDWithPlusAndSlash = () =>
+    randomBytes(16).fill(0xfb, 6, 9).toString("base64");
 
 const ldap = ldif =>
     execFileSync(
@@ -73,7 +74,7 @@ async function connect(identifier, groupSettings) {
     const entry = (rdn, objectClass, attributes) => `dn: ${rdn},${base}
 objectClass: ${objectClass}
 objectClass: extensibleObject
-objectGUID:: ${objectGUIDWithSlashes()}
+objectGUID:: ${objectGUIDWithPlusAndSlash()}
 distinguishedName: ${rdn},${base}
 ${attributes}
 
@@ -385,7 +386,7 @@ test("allows giving a group its identifier back as its name", async () => {
 });
 
 test("allows what a cleanup of groups that are gone does", async () => {
-    const { call, succeed, server, base, group, groupMapper, sync } =
+    const { call, succeed, server, base, group, userId, groupMapper, sync } =
         await connect("objectGUID");
     await sync();
     const team = await group("team");
@@ -413,8 +414,34 @@ test("allows what a cleanup of groups that are gone does", async () => {
         `cn=team,${base}`,
         EDITS.renaming.instead
     );
+    assertRefused(
+        await call("PUT", `/users/${await userId("bob")}/groups/${team.id}`),
+        `cn=team,${base}`,
+        EDITS["adding a member to"].instead
+    );
     await succeed("DELETE", `/groups/${team.id}`);
     assert.equal(await group("team"), undefined);
+});
+
+test("refuses to delete a directory's group in a place like that of the cleanup", async () => {
+    const { call, succeed, group } = await connect("entryUUID");
+    await succeed("POST", "/groups", { name: "otterscale-group-check-old" });
+    const similar = await group("otterscale-group-check-old");
+    const own = await group("own");
+    const nested = await succeed("POST", `/groups/${own.id}/children`, {
+        name: "otterscale-group-check"
+    });
+    for (const parent of [similar, nested]) {
+        const { id } = await succeed("POST", `/groups/${parent.id}/children`, {
+            name: randomUUID(),
+            attributes: { entryDN: ["cn=inner"] }
+        });
+        assertRefused(
+            await call("DELETE", `/groups/${id}`),
+            "cn=inner",
+            EDITS.deleting.instead
+        );
+    }
 });
 
 for (const identifier of Object.keys(SERVERS)) {
@@ -533,6 +560,38 @@ test("lets Keycloak import users with their groups", async () => {
         [id]
     );
     assert.deepEqual(await groupIdsAfterSignIn("bob"), [(await group("other")).id]);
+});
+
+test("lets an admin import all users of a directory with their groups", async () => {
+    const { server, succeed, group, userId } = await connect("entryUUID", {
+        mode: "IMPORT"
+    });
+    const path = `/user-storage/${server}/sync?action=triggerFullSync`;
+    const { added, failed } = await succeed("POST", path);
+    assert.deepEqual({ added, failed }, { added: 2, failed: 0 });
+    const groups = await succeed("GET", `/users/${await userId("alice")}/groups`);
+    assert.deepEqual(
+        groups.map(group => group.id),
+        [(await group("team")).id]
+    );
+});
+
+test("lets a partial import add a member and overwrite a group", async () => {
+    const { succeed, group, userId, sync } = await connect("entryUUID");
+    await sync();
+    const team = await group("team");
+    const users = [{ username: "imported", groups: [team.path] }];
+    await succeed("POST", "/partialImport", { ifResourceExists: "FAIL", users });
+    const groups = await succeed("GET", `/users/${await userId("imported")}/groups`);
+    assert.deepEqual(
+        groups.map(group => group.id),
+        [team.id]
+    );
+    const { overwritten } = await succeed("POST", "/partialImport", {
+        ifResourceExists: "OVERWRITE",
+        groups: [{ name: team.name, path: team.path, attributes: team.attributes }]
+    });
+    assert.equal(overwritten, 1);
 });
 
 test("says that an email is taken when Keycloak finds a user to import", async () => {
