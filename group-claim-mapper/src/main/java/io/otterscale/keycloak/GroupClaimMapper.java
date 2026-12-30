@@ -11,6 +11,7 @@ import org.jboss.logging.Logger;
 import org.keycloak.models.ClientSessionContext;
 import org.keycloak.models.GroupModel;
 import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.KeycloakSessionFactory;
 import org.keycloak.models.ProtocolMapperContainerModel;
 import org.keycloak.models.ProtocolMapperModel;
 import org.keycloak.models.RealmModel;
@@ -77,6 +78,11 @@ public class GroupClaimMapper extends AbstractOIDCProtocolMapper
 
     static {
         OIDCAttributeMapperHelper.addIncludeInTokensConfig(CONFIG, GroupClaimMapper.class);
+    }
+
+    @Override
+    public void postInit(KeycloakSessionFactory factory) {
+        factory.register(new DirectoryGroupGuard());
     }
 
     @Override

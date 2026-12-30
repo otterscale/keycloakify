@@ -241,7 +241,11 @@ const everywhere = groups => ({
 });
 
 before(async () => {
-    await start(IMAGE, "start-dev");
+    await start(
+        IMAGE,
+        "start-dev",
+        "--spi-group--jpa--escape-slashes-in-group-path=true"
+    );
     const { status, text } = await admin("POST", "", realm);
     assert.equal(status, 201, text);
 });
@@ -585,4 +589,17 @@ test("a mapper whose role client is gone writes the ids and logs why", async () 
     await logged(
         new RegExp(`WARN.*"broken", for client "${clientId}" of realm "${REALM}".*"gone"`)
     );
+});
+
+test("refuses to rename a directory's group when Keycloak escapes slashes in paths", async () => {
+    const group = {
+        name: "Zm9v/2Jhci9i/XovcXV4Lw==",
+        attributes: { distinguishedName: ["CN=team"] }
+    };
+    assert.equal((await admin("POST", `/${REALM}/groups`, group)).status, 201);
+    const [{ id }] = (await admin("GET", `/${REALM}/groups?search=Zm9v`)).body;
+    const path = `/${REALM}/groups/${id}`;
+    const { status, text } = await admin("PUT", path, { ...group, name: "team" });
+    assert.equal(status, 400, text);
+    assert.equal((await admin("GET", path)).body.name, group.name);
 });

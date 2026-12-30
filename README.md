@@ -47,7 +47,7 @@ The mapper runs after every other mapper and replaces one claim with an array of
 
 A user without groups and roles gets an empty array. Whatever other mappers wrote to the claim is removed, also when they are added later or run because of an optional scope. Group names never get into the claim, so nobody gains access by giving a group the name of a role or the id of another group.
 
-The image of this repository, `ghcr.io/otterscale/keycloakify`, holds the mapper at `/otterscale-group-claim-mapper.jar`, next to the theme. Copy it to `/opt/keycloak/providers/` before Keycloak starts, then add a mapper of the type `otterscale-group-claim-mapper` ("Group IDs and Client Roles") to a client or a client scope.
+The image of this repository, `ghcr.io/otterscale/keycloakify`, holds the jar with the mapper at `/otterscale-group-claim-mapper.jar`, next to the theme. Copy it to `/opt/keycloak/providers/` before Keycloak starts, then add a mapper of the type `otterscale-group-claim-mapper` ("Group IDs and Client Roles") to a client or a client scope.
 
 **Check that Keycloak has loaded the mapper**, after an upgrade as well: `kcadm.sh get serverinfo` has to list `otterscale-group-claim-mapper`. When the jar is missing, Keycloak starts and people sign in as before, but the claim holds whatever other mappers write, group names included. Keycloak logs nothing about it when it starts or when people sign in. The admin console no longer lists the mapper, but the admin API still returns it as part of its client or client scope, so finding it there does not mean that the jar is loaded.
 
@@ -70,18 +70,41 @@ Both log a warning with the names of the mapper, the client and the realm, for e
 
 Each group adds about 52 bytes to a token. The mapper never shortens the list because of its size, as that would silently take access away. A user in 300 groups gets an access token of about 17 KB, and many HTTP servers refuse headers larger than 8 KB. When groups come from a directory, import only the ones that are used to grant access.
 
-## Building and testing the mapper
+## Groups of a directory
+
+The jar also refuses what administrators change in Keycloak about a group that comes from AD or LDAP. Such a change does not reach the directory, and Keycloak knows the group by its name and place only. After somebody renames, moves or deletes it, the next sync or login makes the group again with another id, so its members lose the access given to the old one. A member who is added in Keycloak has access that nobody sees in the directory.
+
+Keycloak then answers with the status 400, leaves everything as it was, and says where to make the change:
+
+> The group CN=ml-team,OU=Groups,DC=example,DC=com comes from AD or LDAP. Rename or move it there.
+
+This needs no setting, only the jar, and holds for the admin console and for the `groups` and `users` endpoints of the admin API. They refuse to:
+
+-   rename the group, or move it
+-   add a member to it, also when creating a user, and also because it is a default group
+-   delete it, or a group that it is in
+
+A group is protected when it has both of these, which come from the group mapper of the LDAP connection:
+
+-   an identifier as its name: set **Group Name LDAP Attribute** to `objectGUID` for AD, or to `entryUUID`
+-   its DN as an attribute: add `distinguishedName` or `entryDN`, spelled like this, to **Mapped Group Attributes**
+
+What the directory changes still arrives. Logins, syncs and imports of a realm are never refused, nor is a partial import, which can overwrite a group. Two kinds of groups can be deleted, because the otterscale chart deletes the groups that are gone from the directory: those with the attribute `missing-since`, and those inside the top-level group `otterscale-group-check`.
+
+**This prevents mistakes, it is no security boundary.** An administrator can remove the attributes of a group first, and the SCIM API of a realm, which is off by default, does not refuse anything. Keep **Groups Path** of the group mapper at `/`: renaming or moving a Keycloak group that the directory's groups are in is not refused, and gives them all new ids.
+
+## Building and testing the jar
 
 You need [Docker](https://docs.docker.com/get-docker/) with BuildKit, and Node.js. Java and Maven are not needed.
 
 ```bash
 npm run build-group-claim-mapper # Writes dist_keycloak/otterscale-group-claim-mapper.jar
-npm run test-group-claim-mapper  # Runs Keycloak with the mapper and checks its tokens
+npm run test-group-claim-mapper  # Runs Keycloak with the jar, and OpenLDAP, and checks what they do
 ```
 
 ## Upgrading Keycloak
 
-The mapper uses internal classes of Keycloak, which can change in any release. **Rebuild and retest it for every Keycloak upgrade, patch releases included:** change the Keycloak version in the first line of `group-claim-mapper/Dockerfile`, run the test, and release a new image. The mapper is compiled against the libraries of that Keycloak image and tested on the same image.
+The jar uses internal classes of Keycloak, which can change in any release. **Rebuild and retest it for every Keycloak upgrade, patch releases included:** change the Keycloak version in the first line of `group-claim-mapper/Dockerfile`, run the test, and release a new image. The jar is compiled against the libraries of that Keycloak image and tested on the same image.
 
 # Initializing the account theme
 

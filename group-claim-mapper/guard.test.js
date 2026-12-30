@@ -1,0 +1,546 @@
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { execFileSync } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { IMAGE, docker, form, keycloak, mapper, removeContainer } from "./keycloak.js";
+
+const KEYCLOAK = "gm-keycloak-guard-test";
+const OPENLDAP = "gm-openldap-guard-test";
+const PASSWORD = "password";
+const ADMIN_DN = "cn=admin,dc=test";
+
+// The other tests run Keycloak without a path before /admin.
+const { start, ok, admin } = keycloak(KEYCLOAK, 18301, "/auth");
+
+const SLAPD_CONF = `
+include /etc/openldap/schema/core.schema
+include /etc/openldap/schema/cosine.schema
+include /etc/openldap/schema/inetorgperson.schema
+attributetype ( 1.2.840.113556.1.4.2 NAME 'objectGUID'
+    EQUALITY octetStringMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.40 SINGLE-VALUE )
+attributetype ( 1.2.840.113556.1.4.221 NAME 'sAMAccountName'
+    EQUALITY caseIgnoreMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 SINGLE-VALUE )
+modulepath /usr/lib/openldap
+moduleload back_mdb
+database mdb
+suffix dc=test
+rootdn ${ADMIN_DN}
+rootpw ${PASSWORD}
+directory /tmp
+dbnosync
+`;
+
+/** What Keycloak reads from each kind of server, by the attribute that names the groups. */
+const SERVERS = {
+    objectGUID: { vendor: "ad", name: "sAMAccountName", dn: "distinguishedName" },
+    entryUUID: { vendor: "other", name: "cn", dn: "entryDN" }
+};
+
+/** Has slashes in base64, as one objectGUID in four has. */
+const objectGUID = () => randomBytes(16).fill(0xff, 6, 9).toString("base64");
+
+const ldap = ldif =>
+    execFileSync(
+        "docker",
+        [
+            ...["exec", "--interactive", OPENLDAP, "ldapmodify", "-a", "-x"],
+            ...["-H", "ldap://localhost:3890", "-D", ADMIN_DN, "-w", PASSWORD]
+        ],
+        { input: ldif, stdio: "pipe" }
+    );
+
+const component = (name, providerId, config, more) => ({
+    name,
+    providerId,
+    config: Object.fromEntries(
+        Object.entries(config).map(([key, value]) => [key, [`${value}`]])
+    ),
+    ...more
+});
+
+const userAttribute = (name, ldapAttribute) =>
+    component(name, "user-attribute-ldap-mapper", {
+        "user.model.attribute": name,
+        "ldap.attribute": ldapAttribute,
+        "read.only": true
+    });
+
+/**
+ * Makes a directory with the users alice and bob and the group team, which has alice, and
+ * a realm that has the directory and the group own.
+ */
+async function connect(identifier, groupSettings) {
+    const realm = `realm-${randomUUID()}`;
+    const base = `ou=${realm},dc=test`;
+    const { vendor, name, dn } = SERVERS[identifier];
+    const server = randomUUID();
+
+    const entry = (rdn, objectClass, attributes) => `dn: ${rdn},${base}
+objectClass: ${objectClass}
+objectClass: extensibleObject
+objectGUID:: ${objectGUID()}
+distinguishedName: ${rdn},${base}
+${attributes}
+
+`;
+    const userEntry = username =>
+        entry(
+            `uid=${username}`,
+            "inetOrgPerson",
+            `cn: ${username}\nsn: Test\nmail: ${username}@test\nuserPassword: ${PASSWORD}`
+        );
+    const groupEntry = (group, member) =>
+        entry(
+            `cn=${group}`,
+            "groupOfNames",
+            `sAMAccountName: ${group}\nmember: uid=${member},${base}`
+        );
+    ldap(
+        `dn: ${base}\nobjectClass: organizationalUnit\n\n` +
+            userEntry("alice") +
+            userEntry("bob") +
+            groupEntry("team", "alice")
+    );
+
+    const groupMapper = settings =>
+        component("groups", "group-ldap-mapper", {
+            "groups.dn": base,
+            "group.name.ldap.attribute": identifier,
+            "group.object.classes": "groupOfNames",
+            "mapped.group.attributes": `${name},${dn}`,
+            "membership.ldap.attribute": "member",
+            "membership.attribute.type": "DN",
+            "preserve.group.inheritance": false,
+            mode: "READ_ONLY",
+            ...settings
+        });
+
+    const connection = component(
+        "directory",
+        "ldap",
+        {
+            vendor,
+            connectionUrl: "ldap://localhost:3890",
+            authType: "simple",
+            bindDn: ADMIN_DN,
+            bindCredential: PASSWORD,
+            usersDn: base,
+            userObjectClasses: "inetOrgPerson",
+            usernameLDAPAttribute: "uid",
+            rdnLDAPAttribute: "uid",
+            uuidLDAPAttribute: identifier,
+            editMode: "READ_ONLY",
+            importEnabled: true,
+            cachePolicy: "NO_CACHE"
+        },
+        {
+            id: server,
+            subComponents: {
+                "org.keycloak.storage.ldap.mappers.LDAPStorageMapper": [
+                    userAttribute("username", "uid"),
+                    userAttribute("email", "mail"),
+                    userAttribute("firstName", "cn"),
+                    userAttribute("lastName", "sn"),
+                    groupMapper(groupSettings)
+                ]
+            }
+        }
+    );
+
+    const call = (method, path, body) => admin(method, `/${realm}${path}`, body);
+
+    async function succeed(method, path, body) {
+        const response = await call(method, path, body);
+        assert.ok(response.status < 300, `${method} ${path}: ${response.text}`);
+        return response.body;
+    }
+
+    const created = await admin("POST", "", {
+        realm,
+        enabled: true,
+        groups: [{ name: "own" }],
+        clients: [
+            {
+                clientId: "app",
+                secret: PASSWORD,
+                directAccessGrantsEnabled: true,
+                protocolMappers: [
+                    mapper("groups", "otterscale-group-claim-mapper", {
+                        "claim.name": "groups",
+                        "access.token.claim": "true"
+                    })
+                ]
+            }
+        ],
+        components: { "org.keycloak.storage.UserStorageProvider": [connection] }
+    });
+    assert.equal(created.status, 201, created.text);
+
+    return {
+        base,
+        server,
+        addGroup: (group, member) => ldap(groupEntry(group, member)),
+        groupMapper,
+        call,
+        succeed,
+
+        async sync() {
+            const mappers = await succeed("GET", `/components?parent=${server}`);
+            for (const { id, providerId } of mappers) {
+                if (providerId !== "group-ldap-mapper") continue;
+                const path = `/user-storage/${server}/mappers/${id}/sync`;
+                const result = await succeed("POST", `${path}?direction=fedToKeycloak`);
+                assert.equal(result.failed, 0);
+            }
+        },
+
+        /** The top-level group with this name, in the directory or in Keycloak. */
+        async group(value) {
+            const groups = await succeed("GET", "/groups?briefRepresentation=false");
+            return groups.find(
+                group => group.name === value || group.attributes[name]?.includes(value)
+            );
+        },
+
+        async userId(username) {
+            const users = await succeed("GET", `/users?username=${username}&exact=true`);
+            return users[0]?.id;
+        },
+
+        /** The ids of the groups that a user has after signing in. */
+        async signIn(username) {
+            const { access_token } = await ok(
+                `/realms/${realm}/protocol/openid-connect/token`,
+                form({
+                    grant_type: "password",
+                    client_id: "app",
+                    client_secret: PASSWORD,
+                    username,
+                    password: PASSWORD
+                })
+            );
+            const claims = Buffer.from(access_token.split(".")[1], "base64url");
+            return JSON.parse(claims).groups;
+        }
+    };
+}
+
+const EDITS = {
+    "adding a member to": {
+        instead: "Add members to it there.",
+        request: async ({ userId }, { id }) => [
+            "PUT",
+            `/users/${await userId("bob")}/groups/${id}`
+        ]
+    },
+    "creating a user in": {
+        instead: "Add members to it there.",
+        request: (_, { path }) => ["POST", "/users", { username: "new", groups: [path] }]
+    },
+    renaming: {
+        instead: "Rename or move it there.",
+        request: (_, group) => ["PUT", `/groups/${group.id}`, { ...group, name: "nicer" }]
+    },
+    moving: {
+        instead: "Rename or move it there.",
+        request: async ({ group }, moved) => [
+            "POST",
+            `/groups/${(await group("own")).id}/children`,
+            moved
+        ]
+    },
+    deleting: {
+        instead: "Delete it there.",
+        request: (_, { id }) => ["DELETE", `/groups/${id}`]
+    }
+};
+
+function assertRefused({ status, body, text }, dn, instead) {
+    assert.equal(status, 400, text);
+    assert.equal(body.errorMessage, `The group ${dn} comes from AD or LDAP. ${instead}`);
+}
+
+const STARTUP_REALM = {
+    realm: "startup",
+    enabled: true,
+    groups: [{ name: randomUUID(), attributes: { entryDN: ["cn=team"] } }]
+};
+STARTUP_REALM.users = [
+    { username: "member", groups: [`/${STARTUP_REALM.groups[0].name}`] }
+];
+
+const writeAndRun = (variable, file, command) => [
+    "-c",
+    `mkdir -p "$(dirname ${file})" && printf '%s\\n' "$${variable}" > ${file} && exec ${command}`
+];
+
+before(async () => {
+    removeContainer(OPENLDAP);
+    await start(
+        ...["--env", `REALM=${JSON.stringify(STARTUP_REALM)}`],
+        ...["--entrypoint", "sh", IMAGE],
+        ...writeAndRun(
+            "REALM",
+            "/opt/keycloak/data/import/startup-realm.json",
+            "/opt/keycloak/bin/kc.sh start-dev --import-realm"
+        )
+    );
+    docker(
+        ...["run", "--detach", "--name", OPENLDAP, "--network", `container:${KEYCLOAK}`],
+        ...["--env", `SLAPD_CONF=${SLAPD_CONF}`, "--entrypoint", "sh"],
+        "osixia/openldap:2.6.15",
+        ...writeAndRun(
+            "SLAPD_CONF",
+            "/tmp/slapd.conf",
+            "slapd -f /tmp/slapd.conf -h ldap://:3890 -d none"
+        )
+    );
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+        try {
+            ldap("dn: dc=test\nobjectClass: domain\n");
+            break;
+        } catch (error) {
+            if (Date.now() > deadline) throw error;
+            await sleep(200);
+        }
+    }
+});
+
+after(() => {
+    removeContainer(OPENLDAP);
+    removeContainer(KEYCLOAK);
+});
+
+for (const identifier of Object.keys(SERVERS)) {
+    test(`refuses changes of a group that is named by its ${identifier}`, async t => {
+        const directory = await connect(identifier);
+        const { base, call, succeed, group, signIn, sync } = directory;
+        await sync();
+        const { id } = await group("team");
+        const state = async () => ({
+            group: await succeed("GET", `/groups/${id}`),
+            alice: await signIn("alice"),
+            bob: await signIn("bob"),
+            users: (await succeed("GET", "/users")).map(user => user.username).sort()
+        });
+        const before = await state();
+        assert.deepEqual([before.alice, before.bob], [[id], []]);
+
+        for (const [edit, { instead, request }] of Object.entries(EDITS)) {
+            await t.test(edit, async () => {
+                const response = await call(...(await request(directory, before.group)));
+                assertRefused(response, `cn=team,${base}`, instead);
+                assert.deepEqual(await state(), before);
+            });
+        }
+    });
+}
+
+test("refuses to move a directory's group out of a group, or to delete that group", async () => {
+    const { call, succeed, group } = await connect("entryUUID");
+    const own = await group("own");
+    const inner = await succeed("POST", `/groups/${own.id}/children`, {
+        name: randomUUID(),
+        attributes: { entryDN: ["cn=inner"] }
+    });
+
+    assertRefused(await call("POST", "/groups", inner), "cn=inner", EDITS.moving.instead);
+    assertRefused(
+        await call("DELETE", `/groups/${own.id}`),
+        "cn=inner",
+        EDITS.deleting.instead
+    );
+    assert.deepEqual(
+        (await succeed("GET", `/groups/${own.id}/children`)).map(child => child.id),
+        [inner.id]
+    );
+});
+
+for (const [title, group] of Object.entries({
+    "has the name of a directory's group, but no DN": { name: randomUUID() },
+    "has a DN, but no identifier as its name": {
+        name: "team",
+        attributes: { entryDN: ["cn=team"] }
+    }
+})) {
+    test(`allows every change of a group that ${title}`, async () => {
+        const directory = await connect("entryUUID");
+        const { succeed } = directory;
+        await succeed("POST", "/groups", group);
+        const { id } = await directory.group(group.name);
+        for (const { request } of Object.values(EDITS)) {
+            const current = await succeed("GET", `/groups/${id}`);
+            await succeed(...(await request(directory, current)));
+        }
+        assert.equal((await directory.call("GET", `/groups/${id}`)).status, 404);
+    });
+}
+
+test("allows giving a group its identifier back as its name", async () => {
+    const { succeed, group } = await connect("entryUUID");
+    const attributes = { entryDN: ["cn=team"] };
+    const name = randomUUID();
+    await succeed("POST", "/groups", { name: "renamed", attributes });
+    const { id } = await group("renamed");
+    await succeed("PUT", `/groups/${id}`, { name, attributes });
+    assert.equal((await group(name)).id, id);
+});
+
+test("allows what a cleanup of groups that are gone does", async () => {
+    const { call, succeed, server, base, group, groupMapper, sync } =
+        await connect("objectGUID");
+    await sync();
+    const team = await group("team");
+
+    await succeed("POST", "/groups", { name: "otterscale-group-check" });
+    await succeed("POST", "/components", {
+        ...groupMapper({ "groups.path": "/otterscale-group-check" }),
+        name: "check",
+        parentId: server,
+        providerType: "org.keycloak.storage.ldap.mappers.LDAPStorageMapper"
+    });
+    await sync();
+    const check = await group("otterscale-group-check");
+    const [copy] = await succeed("GET", `/groups/${check.id}/children`);
+    assert.equal(copy.name, team.name);
+    await succeed("DELETE", `/groups/${check.id}`);
+
+    const marked = {
+        ...team,
+        attributes: { ...team.attributes, "missing-since": ["2026-01-01"] }
+    };
+    await succeed("PUT", `/groups/${team.id}`, marked);
+    assertRefused(
+        await call("PUT", `/groups/${team.id}`, { ...marked, name: "nicer" }),
+        `cn=team,${base}`,
+        EDITS.renaming.instead
+    );
+    await succeed("DELETE", `/groups/${team.id}`);
+    assert.equal(await group("team"), undefined);
+});
+
+for (const identifier of Object.keys(SERVERS)) {
+    test(`takes over what changes in a directory with ${identifier}`, async () => {
+        const { base, addGroup, group, signIn, sync } = await connect(identifier);
+        await sync();
+        const { id } = await group("team");
+
+        ldap(`dn: cn=team,${base}
+changetype: modrdn
+newrdn: cn=squad
+deleteoldrdn: 1
+
+dn: cn=squad,${base}
+changetype: modify
+replace: sAMAccountName
+sAMAccountName: squad
+-
+replace: distinguishedName
+distinguishedName: cn=squad,${base}
+-
+add: member
+member: uid=bob,${base}
+`);
+        addGroup("new", "bob");
+        await sync();
+        assert.equal((await group("squad")).id, id);
+        assert.deepEqual(await signIn("alice"), [id]);
+        assert.deepEqual(await signIn("bob"), [id, (await group("new")).id].sort());
+    });
+}
+
+const DROP = { "drop.non.existing.groups.during.sync": true };
+const remove = dn => ldap(`dn: ${dn}\nchangetype: delete\n`);
+
+test("lets a sync delete the groups that are gone", async () => {
+    const { base, addGroup, group, sync } = await connect("entryUUID", DROP);
+    await sync();
+    addGroup("new", "bob");
+    remove(`cn=team,${base}`);
+    await sync();
+    assert.ok(await group("new"));
+    assert.equal(await group("team"), undefined);
+});
+
+test("lets Keycloak sync the groups when an admin changes a user", async () => {
+    // With inheritance, Keycloak syncs once it finds a user in a group that it does not know.
+    const { base, addGroup, call, succeed, group, userId, sync } = await connect(
+        "entryUUID",
+        { ...DROP, "preserve.group.inheritance": true }
+    );
+    await sync();
+    const bob = await userId("bob");
+    addGroup("new", "bob");
+    remove(`cn=team,${base}`);
+    await succeed("POST", "/groups", { name: "other" });
+    const { id } = await group("other");
+    const { status, text } = await call("PUT", `/users/${bob}/groups/${id}`);
+    assert.equal(status, 204, text);
+    assert.ok(await group("new"));
+    assert.equal(await group("team"), undefined);
+});
+
+test("lets Keycloak sync in the background", async () => {
+    const { base, server, addGroup, succeed, group, sync } = await connect(
+        "entryUUID",
+        DROP
+    );
+    await sync();
+    addGroup("new", "bob");
+    remove(`cn=team,${base}`);
+    const connection = await succeed("GET", `/components/${server}`);
+    connection.config.fullSyncPeriod = ["1"];
+    await succeed("PUT", `/components/${server}`, connection);
+    const deadline = Date.now() + 20_000;
+    while (!(await group("new")) || (await group("team"))) {
+        assert.ok(Date.now() < deadline, "the groups did not sync");
+        await sleep(200);
+    }
+});
+
+test("lets a new user sign in when a directory's group is a default group", async () => {
+    const { succeed, group, signIn, sync } = await connect("entryUUID");
+    await sync();
+    const { id } = await group("team");
+    await succeed("PUT", `/default-groups/${id}`);
+    assert.deepEqual(await signIn("bob"), [id]);
+});
+
+test("lets Keycloak import users with their groups", async () => {
+    const { addGroup, succeed, group, userId, signIn, sync } = await connect(
+        "entryUUID",
+        {
+            mode: "IMPORT"
+        }
+    );
+    addGroup("other", "bob");
+    await sync();
+    const { id } = await group("team");
+    // Finding alice imports her in an admin request, and signing in imports bob.
+    const groups = await succeed("GET", `/users/${await userId("alice")}/groups`);
+    assert.deepEqual(
+        groups.map(group => group.id),
+        [id]
+    );
+    assert.deepEqual(await signIn("bob"), [(await group("other")).id]);
+});
+
+test("keeps the groups when a directory is disconnected", async () => {
+    const { server, succeed, group, sync } = await connect("entryUUID");
+    await sync();
+    const { id } = await group("team");
+    await succeed("DELETE", `/components/${server}`);
+    assert.equal((await group("team")).id, id);
+});
+
+test("lets Keycloak import a realm with directories' groups when it starts", async () => {
+    const [{ id }] = (await admin("GET", "/startup/users?username=member")).body;
+    const groups = (await admin("GET", `/startup/users/${id}/groups`)).body;
+    assert.deepEqual(
+        groups.map(group => group.name),
+        [STARTUP_REALM.groups[0].name]
+    );
+});
