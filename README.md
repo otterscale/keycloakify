@@ -38,7 +38,7 @@ You can customize this behavior, see documentation [here](https://docs.keycloaki
 
 # Group claim mapper
 
-`group-claim-mapper/` is a Keycloak protocol mapper. It gives an application stable group ids to grant access to, which the built-in mappers cannot: they only write group names and paths, and those change when somebody renames a group.
+`group-claim-mapper/` is a Keycloak protocol mapper, with a check that [protects the groups of a directory](#groups-of-a-directory). The mapper gives an application stable group ids to grant access to, which the built-in mappers cannot: they only write group names and paths, and those change when somebody renames a group.
 
 The mapper runs after every other mapper and replaces one claim with an array of strings:
 
@@ -49,7 +49,7 @@ A user without groups and roles gets an empty array. Whatever other mappers wrot
 
 The image of this repository, `ghcr.io/otterscale/keycloakify`, holds the jar with the mapper at `/otterscale-group-claim-mapper.jar`, next to the theme. Copy it to `/opt/keycloak/providers/` before Keycloak starts, then add a mapper of the type `otterscale-group-claim-mapper` ("Group IDs and Client Roles") to a client or a client scope.
 
-**Check that Keycloak has loaded the mapper**, after an upgrade as well: `kcadm.sh get serverinfo` has to list `otterscale-group-claim-mapper`. When the jar is missing, Keycloak starts and people sign in as before, but the claim holds whatever other mappers write, group names included. Keycloak logs nothing about it when it starts or when people sign in. The admin console no longer lists the mapper, but the admin API still returns it as part of its client or client scope, so finding it there does not mean that the jar is loaded.
+**Check that Keycloak has loaded the mapper**, after an upgrade as well: `kcadm.sh get serverinfo` has to list `otterscale-group-claim-mapper`. When the jar is missing, Keycloak starts and people sign in as before, but the claim holds whatever other mappers write, group names included. Nothing refuses [changes of a directory's groups](#groups-of-a-directory) either. Keycloak logs nothing about it when it starts or when people sign in. The admin console no longer lists the mapper, but the admin API still returns it as part of its client or client scope, so finding it there does not mean that the jar is loaded.
 
 **Use one mapper of this type per claim**, counting those that a client gets from its client scopes. With two, either may run last and overwrite the other.
 
@@ -72,26 +72,31 @@ Each group adds about 52 bytes to a token. The mapper never shortens the list be
 
 ## Groups of a directory
 
-The jar also refuses what administrators change in Keycloak about a group that comes from AD or LDAP. Such a change does not reach the directory, and Keycloak knows the group by its name and place only. After somebody renames, moves or deletes it, the next sync or login makes the group again with another id, so its members lose the access given to the old one. A member who is added in Keycloak has access that nobody sees in the directory.
+The jar also keeps administrators from changing in Keycloak which groups of an AD or LDAP server there are, and who is in them. Such a change does not reach the directory, and Keycloak knows the group by its name and place only. After somebody renames, moves or deletes it, the next sync or login makes the group again with another id, so its members lose the access given to the old one. A member who is added in Keycloak has access that nobody sees in the directory. Roles and attributes of the group can still be changed.
 
 Keycloak then answers with the status 400, leaves everything as it was, and says where to make the change:
 
 > The group CN=ml-team,OU=Groups,DC=example,DC=com comes from AD or LDAP. Rename or move it there.
 
-This needs no setting, only the jar, and holds for the admin console and for the `groups` and `users` endpoints of the admin API. They refuse to:
+The `groups` and `users` endpoints of the admin API, which the admin console uses too, refuse to:
 
 -   rename the group, or move it
--   add a member to it, also when creating a user, and also because it is a default group
+-   add a member to it, also when creating a user. When it is a default group, new users still join it
 -   delete it, or a group that it is in
 
-A group is protected when it has both of these, which come from the group mapper of the LDAP connection:
+Loading the jar is enough, no mapper has to be added. But the group mapper of the LDAP connection needs these settings:
 
--   an identifier as its name: set **Group Name LDAP Attribute** to `objectGUID` for AD, or to `entryUUID`
--   its DN as an attribute: add `distinguishedName` or `entryDN`, spelled like this, to **Mapped Group Attributes**
+-   **Group Name LDAP Attribute**: `objectGUID` for AD, or `entryUUID`. The jar knows the groups by such a name.
+-   **Mapped Group Attributes**: `distinguishedName` or `entryDN` has to be in it, spelled like this.
+-   **Mode**: `READ_ONLY`. With `LDAP_ONLY`, Keycloak adds a member to the directory's group in the directory, and the jar does not refuse it. With `IMPORT`, creating a user who exists in the directory can fail with the message above instead of saying that the user exists.
 
-What the directory changes still arrives. Logins, syncs and imports of a realm are never refused, nor is a partial import, which can overwrite a group. Two kinds of groups can be deleted, because the otterscale chart deletes the groups that are gone from the directory: those with the attribute `missing-since`, and those inside the top-level group `otterscale-group-check`.
+Set the connection to **Edit mode** `READ_ONLY` too. With `WRITABLE`, a user can stay in the directory whose creation was refused.
 
-**This prevents mistakes, it is no security boundary.** An administrator can remove the attributes of a group first, and the SCIM API of a realm, which is off by default, does not refuse anything. Keep **Groups Path** of the group mapper at `/`: renaming or moving a Keycloak group that the directory's groups are in is not refused, and gives them all new ids.
+What the directory changes still arrives. Logins, syncs and imports of a realm are never refused, nor is a partial import, which can overwrite a group. The cleanup job of the otterscale chart has to delete two kinds of groups, so these can be deleted: those with the attribute `missing-since`, which marks groups that are gone from the directory, and those inside the top-level group `otterscale-group-check`, where the job makes copies of the current groups to compare.
+
+To delete a group that Keycloak no longer gets from the directory, for example because the connection was removed, add the attribute `missing-since` to it first, with any value, and to every group of a directory inside it.
+
+**This prevents mistakes, it is no security boundary.** An administrator can remove the attributes of a group first. A workflow with the step `join-group` can add members, and the SCIM API of a realm, which is off by default, does not refuse anything. Keep **Groups Path** of the group mapper at `/`: renaming or moving a Keycloak group that the directory's groups are in is not refused, and gives them all new ids.
 
 ## Building and testing the jar
 

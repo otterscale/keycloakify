@@ -243,7 +243,8 @@ const EDITS = {
         ]
     },
     deleting: {
-        instead: "Delete it there.",
+        instead:
+            "Delete it there. If Keycloak no longer gets it from there, give it the attribute missing-since first.",
         request: (_, { id }) => ["DELETE", `/groups/${id}`]
     }
 };
@@ -294,7 +295,10 @@ before(async () => {
             ldap("dn: dc=test\nobjectClass: domain\n");
             break;
         } catch (error) {
-            if (Date.now() > deadline) throw error;
+            if (Date.now() > deadline) {
+                docker("logs", OPENLDAP);
+                throw error;
+            }
             await sleep(200);
         }
     }
@@ -496,11 +500,19 @@ test("lets Keycloak sync in the background", async () => {
     }
 });
 
-test("lets a new user sign in when a directory's group is a default group", async () => {
-    const { succeed, group, groupIdsAfterSignIn, sync } = await connect("entryUUID");
+test("lets new users join a directory's group that is a default group", async () => {
+    const { call, succeed, group, userId, groupIdsAfterSignIn, sync } =
+        await connect("entryUUID");
     await sync();
     const { id } = await group("team");
     await succeed("PUT", `/default-groups/${id}`);
+    await succeed("POST", "/users", { username: "local" });
+    const groups = await succeed("GET", `/users/${await userId("local")}/groups`);
+    assert.deepEqual(
+        groups.map(group => group.id),
+        [id]
+    );
+    assert.equal((await call("POST", "/users", { username: "bob" })).status, 409);
     assert.deepEqual(await groupIdsAfterSignIn("bob"), [id]);
 });
 
@@ -523,12 +535,28 @@ test("lets Keycloak import users with their groups", async () => {
     assert.deepEqual(await groupIdsAfterSignIn("bob"), [(await group("other")).id]);
 });
 
-test("keeps the groups when a directory is disconnected", async () => {
-    const { server, succeed, group, sync } = await connect("entryUUID");
+test("says that an email is taken when Keycloak finds a user to import", async () => {
+    const { call, succeed, userId } = await connect("entryUUID", { mode: "IMPORT" });
+    await succeed("POST", "/users", { username: "local" });
+    const { status, body } = await call("PUT", `/users/${await userId("local")}`, {
+        email: "alice@test"
+    });
+    assert.equal(status, 409);
+    assert.equal(body.errorMessage, "User exists with same email");
+});
+
+test("keeps the groups of a disconnected directory until they are marked", async () => {
+    const { server, call, succeed, group, sync } = await connect("entryUUID");
     await sync();
     const { id } = await group("team");
     await succeed("DELETE", `/components/${server}`);
-    assert.equal((await group("team")).id, id);
+    const team = await group("team");
+    assert.equal(team.id, id);
+
+    assert.equal((await call("DELETE", `/groups/${id}`)).status, 400);
+    team.attributes["missing-since"] = ["any value"];
+    await succeed("PUT", `/groups/${id}`, team);
+    await succeed("DELETE", `/groups/${id}`);
 });
 
 test("lets Keycloak import a realm with directories' groups when it starts", async () => {

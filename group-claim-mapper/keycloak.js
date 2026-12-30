@@ -39,7 +39,6 @@ export function keycloak(container, port, relativePath = "") {
     }
 
     async function start(...optionsImageAndCommand) {
-        const deadline = Date.now() + 180_000;
         removeContainer(container);
         docker("build", "--target", "test", "--tag", IMAGE, DIRECTORY);
         docker(
@@ -50,7 +49,7 @@ export function keycloak(container, port, relativePath = "") {
             ...["--env", `KC_HTTP_RELATIVE_PATH=${relativePath || "/"}`],
             ...optionsImageAndCommand
         );
-        await logged(/Listening on:/, deadline);
+        await logged(/Listening on:/, Date.now() + 180_000);
     }
 
     async function request(path, options) {
